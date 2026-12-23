@@ -1,0 +1,70 @@
+print_job:
+  fields:
+    device_id: &device
+      required: true
+      selector:
+        device:
+          integration: formlabs_local
+    file:
+      required: true
+      example: bracket.form
+      selector:
+        text:
+    folder: &folder
+      default: queue
+      selector:
+        select:
+          options: [queue, archive]
+    job_name:
+      selector:
+        text:
+    keep_in_queue:
+      selector:
+        boolean:
+reprint:
+  fields:
+    device_id: *device
+    history_id:
+      required: true
+      selector:
+        text:
+    job_name:
+      selector:
+        text:
+print_next:
+  fields:
+    device_id: *device
+delete_file:
+  fields:
+    device_id: *device
+    file:
+      required: true
+      selector:
+        text:
+    folder: *folder
+move_file:
+  fields:
+    device_id: *device
+    file:
+      required: true
+      selector:
+        text:
+    folder: *folder
+    to:
+      required: true
+      selector:
+        select:
+          options: [queue, archive]
+remove_history:
+  fields:
+    device_id: *device
+    history_id:
+      selector:
+        text:
+    all:
+      default: false
+      selector:
+        boolean:
+refresh_queue:
+  fields:
+    device_id: *device

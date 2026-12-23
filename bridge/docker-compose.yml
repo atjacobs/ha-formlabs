@@ -1,0 +1,35 @@
+# formlabs-bridge: runs next to preform-linux (https://github.com/mkebiclioglu/preform-linux)
+# and gives the Home Assistant integration authenticated access to the jobs folder and
+# to printing. PreFormServer itself stays on loopback.
+#
+#   cp .env.example .env   # set BRIDGE_TOKEN and PREFORM_JOBS_HOST_DIR
+#   docker compose up -d
+services:
+  formlabs-bridge:
+    image: python:3.13-alpine
+    container_name: formlabs-bridge
+    command: ["python3", "-u", "/app/formlabs_bridge.py"]
+    # Same uid/gid as preform-linux's PUID/PGID so both can read and write the jobs folder.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ./formlabs_bridge.py:/app/formlabs_bridge.py:ro
+      - ${PREFORM_JOBS_HOST_DIR:-../../preform-linux/jobs}:/jobs
+    environment:
+      BRIDGE_TOKEN: ${BRIDGE_TOKEN:?set BRIDGE_TOKEN in .env}
+      PREFORM_URL: ${PREFORM_URL:-http://preform:44388}
+      PREFORM_JOBS_DIR: ${PREFORM_JOBS_DIR:-Z:/jobs}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    ports:
+      - "${BRIDGE_BIND:-0.0.0.0}:${BRIDGE_PORT:-44389}:44389"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:44389/health',timeout=5)"]
+      interval: 30s
+      timeout: 10s
+    restart: unless-stopped
+    networks: [preform]
+
+networks:
+  preform:
+    # The network preform-linux's compose project creates ("<project>_preform").
+    name: ${PREFORM_NETWORK:-preform-linux_preform}
+    external: true

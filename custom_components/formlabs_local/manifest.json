@@ -1,0 +1,15 @@
+{
+  "domain": "formlabs_local",
+  "name": "Formlabs (Local)",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["frontend", "http", "lovelace", "websocket_api"],
+  "documentation": "https://github.com/OWNER/ha-formlabs-local",
+  "integration_type": "device",
+  "iot_class": "local_polling",
+  "issue_tracker": "https://github.com/OWNER/ha-formlabs-local/issues",
+  "loggers": ["custom_components.formlabs_local"],
+  "requirements": [],
+  "version": "0.1.0",
+  "zeroconf": ["_formlabs_formule._tcp.local."]
+}

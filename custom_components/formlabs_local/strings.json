@@ -1,0 +1,309 @@
+{
+  "config": {
+    "flow_title": "{name}",
+    "step": {
+      "user": {
+        "title": "Formlabs printer",
+        "description": "The printer's IP address or host name. It must be reachable on TCP port 35.",
+        "data": {
+          "host": "Host"
+        }
+      },
+      "bridge": {
+        "title": "Job queue (optional)",
+        "description": "To see and print .form files from Home Assistant, run formlabs-bridge next to PreFormServer and enter its URL and token. Leave empty to only monitor {name}.",
+        "data": {
+          "bridge_url": "Bridge URL",
+          "bridge_token": "Bridge token"
+        },
+        "data_description": {
+          "bridge_url": "For example http://192.168.1.10:44389",
+          "bridge_token": "BRIDGE_TOKEN from the bridge's .env file"
+        }
+      },
+      "reconfigure": {
+        "title": "Change printer address",
+        "data": {
+          "host": "Host"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Could not reach a Formlabs printer at that address on port 35.",
+      "unknown_printer": "The printer did not report a serial number.",
+      "bridge_connect": "Could not reach the bridge at that URL.",
+      "bridge_auth": "The bridge rejected the token."
+    },
+    "abort": {
+      "already_configured": "This printer is already set up.",
+      "cannot_connect": "Could not reach the printer.",
+      "wrong_printer": "That address belongs to a different printer.",
+      "reconfigure_successful": "Printer address updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Formlabs options",
+        "data": {
+          "bridge_url": "Bridge URL",
+          "bridge_token": "Bridge token",
+          "archive_printed": "Move printed files from the queue to the archive",
+          "scan_interval": "Status poll interval",
+          "camera_interval": "Camera frame interval",
+          "history_size": "History entries to keep"
+        }
+      }
+    },
+    "error": {
+      "bridge_connect": "Could not reach the bridge at that URL.",
+      "bridge_auth": "The bridge rejected the token."
+    }
+  },
+  "entity": {
+    "sensor": {
+      "status": {
+        "name": "Status",
+        "state": {
+          "offline": "Offline",
+          "unknown": "Unknown",
+          "initializing": "Initializing",
+          "ready": "Ready",
+          "not_ready": "Not ready",
+          "preparing": "Preparing",
+          "preheating": "Preheating",
+          "preprint": "Preparing to print",
+          "printing": "Printing",
+          "pausing": "Pausing",
+          "paused": "Paused",
+          "aborting": "Canceling",
+          "finished": "Finished",
+          "cooling": "Cooling",
+          "door_open": "Door open",
+          "maintenance": "Maintenance",
+          "updating": "Updating",
+          "error": "Error"
+        }
+      },
+      "progress": {
+        "name": "Progress"
+      },
+      "time_remaining": {
+        "name": "Time remaining"
+      },
+      "total_print_time": {
+        "name": "Total print time"
+      },
+      "end_time": {
+        "name": "End time"
+      },
+      "start_time": {
+        "name": "Start time"
+      },
+      "job_name": {
+        "name": "Job"
+      },
+      "current_layer": {
+        "name": "Current layer"
+      },
+      "total_layers": {
+        "name": "Total layers"
+      },
+      "tank_material": {
+        "name": "Tank material"
+      },
+      "cartridge_material": {
+        "name": "Cartridge material"
+      },
+      "cartridge_remaining": {
+        "name": "Cartridge remaining"
+      },
+      "queue": {
+        "name": "Queue"
+      },
+      "last_print": {
+        "name": "Last print"
+      },
+      "camera_status": {
+        "name": "Camera status"
+      }
+    },
+    "binary_sensor": {
+      "printing": {
+        "name": "Printing"
+      },
+      "problem": {
+        "name": "Problem"
+      },
+      "ready_to_print": {
+        "name": "Ready to print"
+      },
+      "online": {
+        "name": "Online"
+      },
+      "remote_print": {
+        "name": "Remote print enabled"
+      }
+    },
+    "camera": {
+      "camera": {
+        "name": "Camera"
+      }
+    },
+    "image": {
+      "job_thumbnail": {
+        "name": "Job thumbnail"
+      }
+    },
+    "event": {
+      "print_event": {
+        "name": "Print event",
+        "state_attributes": {
+          "event_type": {
+            "state": {
+              "print_started": "Print started",
+              "print_paused": "Print paused",
+              "print_resumed": "Print resumed",
+              "print_finished": "Print finished",
+              "print_canceled": "Print canceled",
+              "print_failed": "Print failed",
+              "printer_error": "Printer error",
+              "printer_issue": "Printer issue",
+              "printer_offline": "Printer offline",
+              "printer_online": "Printer online"
+            }
+          }
+        }
+      }
+    },
+    "button": {
+      "print_next": {
+        "name": "Print next in queue"
+      }
+    }
+  },
+  "services": {
+    "print_job": {
+      "name": "Print job",
+      "description": "Send a .form file from the bridge's queue or archive to the printer.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        },
+        "file": {
+          "name": "File",
+          "description": "The .form file name, e.g. bracket.form."
+        },
+        "folder": {
+          "name": "Folder",
+          "description": "queue or archive."
+        },
+        "job_name": {
+          "name": "Job name",
+          "description": "Name shown on the printer. Defaults to the file name."
+        },
+        "keep_in_queue": {
+          "name": "Keep in queue",
+          "description": "Leave the file in the queue instead of moving it to the archive."
+        }
+      }
+    },
+    "reprint": {
+      "name": "Reprint",
+      "description": "Print a job from the history again (needs its file on the bridge).",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        },
+        "history_id": {
+          "name": "History ID",
+          "description": "The id of the history entry."
+        },
+        "job_name": {
+          "name": "Job name",
+          "description": "Name shown on the printer."
+        }
+      }
+    },
+    "print_next": {
+      "name": "Print next",
+      "description": "Print the oldest file in the queue.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        }
+      }
+    },
+    "delete_file": {
+      "name": "Delete file",
+      "description": "Delete a .form file from the bridge.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        },
+        "file": {
+          "name": "File",
+          "description": "The .form file name, e.g. bracket.form."
+        },
+        "folder": {
+          "name": "Folder",
+          "description": "queue or archive."
+        }
+      }
+    },
+    "move_file": {
+      "name": "Move file",
+      "description": "Move a .form file between the queue and the archive.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        },
+        "file": {
+          "name": "File",
+          "description": "The .form file name, e.g. bracket.form."
+        },
+        "folder": {
+          "name": "Folder",
+          "description": "queue or archive."
+        },
+        "to": {
+          "name": "To",
+          "description": "Destination folder."
+        }
+      }
+    },
+    "remove_history": {
+      "name": "Remove history",
+      "description": "Remove one history entry, or all of them.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        },
+        "history_id": {
+          "name": "History ID",
+          "description": "The entry to remove."
+        },
+        "all": {
+          "name": "All",
+          "description": "Clear the whole history."
+        }
+      }
+    },
+    "refresh_queue": {
+      "name": "Refresh queue",
+      "description": "Reload the file lists from the bridge.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        }
+      }
+    }
+  }
+}

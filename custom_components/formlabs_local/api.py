@@ -1,0 +1,232 @@
+"""Websocket commands and HTTP views used by the cards."""
+from __future__ import annotations
+
+import os
+import tempfile
+from http import HTTPStatus
+from typing import Any
+from urllib.parse import quote
+
+import voluptuous as vol
+from aiohttp import web
+
+from homeassistant.components import websocket_api
+from homeassistant.components.http import HomeAssistantView
+from homeassistant.config_entries import ConfigEntryState
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.dispatcher import async_dispatcher_connect
+
+from .const import DOMAIN, FOLDER_ARCHIVE, FOLDER_QUEUE, SIGNAL_JOBS_UPDATED, material_name
+from .coordinator import FormlabsCoordinator
+from .services import coordinator_for_device
+
+MAX_UPLOAD = 1024 * 1024 * 1024
+
+
+def _thumb_url(entry_id: str, kind: str, key: str) -> str:
+    return f"/api/{DOMAIN}/{entry_id}/thumbnail/{kind}/{quote(key, safe='')}"
+
+
+def jobs_payload(coordinator: FormlabsCoordinator) -> dict[str, Any]:
+    entry_id = coordinator.config_entry.entry_id
+
+    def file_item(item: dict[str, Any]) -> dict[str, Any]:
+        meta = item.get("meta") or {}
+        return {
+            **item,
+            "title": item["name"][:-5] if item["name"].lower().endswith(".form") else item["name"],
+            "material": material_name(meta.get("material_code")),
+            "thumbnail": _thumb_url(entry_id, item["folder"], item["name"]),
+        }
+
+    archive_names = {f["name"] for f in coordinator.archive}
+    queue_names = {f["name"] for f in coordinator.queue}
+    history = []
+    for job in coordinator.history:
+        file = job.get("file") or {}
+        names = queue_names if file.get("folder") == FOLDER_QUEUE else archive_names
+        history.append({
+            **job,
+            "material": material_name(job.get("material_code")),
+            "thumbnail": _thumb_url(entry_id, "job", job["id"]) if job.get("has_thumbnail") else None,
+            "can_reprint": bool(coordinator.bridge and file.get("name") in names),
+        })
+    current = coordinator.current_job()
+    if current and current.get("has_thumbnail"):
+        current["thumbnail"] = _thumb_url(entry_id, "job", current["id"])
+    return {
+        "entry_id": entry_id,
+        "printer": coordinator.alias,
+        "serial": coordinator.serial,
+        "has_bridge": coordinator.bridge is not None,
+        "bridge_error": coordinator.bridge_error,
+        "current": current,
+        "queue": [file_item(f) for f in coordinator.queue],
+        "archive": [file_item(f) for f in coordinator.archive],
+        "history": history,
+    }
+
+
+def _resolve(hass: HomeAssistant, msg: dict[str, Any]) -> FormlabsCoordinator:
+    if msg.get("device_id"):
+        return coordinator_for_device(hass, msg["device_id"])
+    entries = [e for e in hass.config_entries.async_entries(DOMAIN) if e.state is ConfigEntryState.LOADED]
+    if msg.get("entry_id"):
+        entries = [e for e in entries if e.entry_id == msg["entry_id"]]
+    if not entries:
+        raise HomeAssistantError("No loaded Formlabs printer")
+    return entries[0].runtime_data
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/jobs",
+    vol.Optional("device_id"): str,
+    vol.Optional("entry_id"): str,
+})
+@websocket_api.async_response
+async def ws_jobs(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    try:
+        coordinator = _resolve(hass, msg)
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+    connection.send_result(msg["id"], jobs_payload(coordinator))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/subscribe_jobs",
+    vol.Optional("device_id"): str,
+    vol.Optional("entry_id"): str,
+})
+@callback
+def ws_subscribe_jobs(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    try:
+        coordinator = _resolve(hass, msg)
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "not_found", str(err))
+        return
+
+    @callback
+    def forward() -> None:
+        connection.send_message(websocket_api.event_message(msg["id"], jobs_payload(coordinator)))
+
+    unsub_signal = async_dispatcher_connect(
+        hass, SIGNAL_JOBS_UPDATED.format(coordinator.config_entry.entry_id), forward
+    )
+    # Progress and state changes arrive with each poll; send the current job along.
+    last: dict[str, Any] = {}
+
+    @callback
+    def on_update() -> None:
+        job = coordinator.tracker.job
+        status = coordinator.data
+        # Only send when something the lists show changed, not on every progress tick.
+        key = {"current": (job.id, job.has_thumbnail, job.name) if job else None,
+               "state": status.state if status else None}
+        if key != last:
+            last.clear()
+            last.update(key)
+            forward()
+
+    unsub_update = coordinator.async_add_listener(on_update)
+
+    @callback
+    def unsubscribe() -> None:
+        unsub_signal()
+        unsub_update()
+
+    connection.subscriptions[msg["id"]] = unsubscribe
+    connection.send_result(msg["id"])
+    forward()
+
+
+@websocket_api.websocket_command({vol.Required("type"): f"{DOMAIN}/printers"})
+@callback
+def ws_printers(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    result = []
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if entry.state is not ConfigEntryState.LOADED:
+            continue
+        coordinator: FormlabsCoordinator = entry.runtime_data
+        result.append({
+            "entry_id": entry.entry_id,
+            "device_id": coordinator._device_id(),  # noqa: SLF001
+            "name": coordinator.alias,
+            "model": coordinator.model,
+            "serial": coordinator.serial,
+            "has_bridge": coordinator.bridge is not None,
+        })
+    connection.send_result(msg["id"], result)
+
+
+def _coordinator(hass: HomeAssistant, entry_id: str) -> FormlabsCoordinator:
+    entry = hass.config_entries.async_get_entry(entry_id)
+    if entry is None or entry.domain != DOMAIN or entry.state is not ConfigEntryState.LOADED:
+        raise web.HTTPNotFound()
+    return entry.runtime_data
+
+
+class ThumbnailView(HomeAssistantView):
+    """Thumbnails of queued, archived, current and past jobs."""
+
+    url = f"/api/{DOMAIN}/{{entry_id}}/thumbnail/{{kind}}/{{key}}"
+    name = f"api:{DOMAIN}:thumbnail"
+
+    async def get(self, request: web.Request, entry_id: str, kind: str, key: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coordinator = _coordinator(hass, entry_id)
+        if kind == "job":
+            data = await coordinator.async_job_thumbnail(key)
+        elif kind in (FOLDER_QUEUE, FOLDER_ARCHIVE):
+            data = await coordinator.async_file_thumbnail(kind, key)
+        else:
+            raise web.HTTPNotFound()
+        if not data:
+            raise web.HTTPNotFound()
+        return web.Response(body=data, content_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
+class UploadView(HomeAssistantView):
+    """Upload a .form file to the bridge's queue: POST the raw file, ?name=part.form."""
+
+    url = f"/api/{DOMAIN}/{{entry_id}}/upload"
+    name = f"api:{DOMAIN}:upload"
+
+    async def post(self, request: web.Request, entry_id: str) -> web.Response:
+        hass: HomeAssistant = request.app["hass"]
+        coordinator = _coordinator(hass, entry_id)
+        name = os.path.basename(request.query.get("name", ""))
+        folder = request.query.get("folder", FOLDER_QUEUE)
+        if not name.lower().endswith(".form") or folder not in (FOLDER_QUEUE, FOLDER_ARCHIVE):
+            return self.json_message("name must end in .form", HTTPStatus.BAD_REQUEST)
+
+        # Spool to disk: .form files can be far larger than the HTTP server's body limit.
+        spool = await hass.async_add_executor_job(tempfile.TemporaryFile)
+        try:
+            size = 0
+            async for chunk in request.content.iter_chunked(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD:
+                    return self.json_message("file too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                await hass.async_add_executor_job(spool.write, chunk)
+            if size == 0:
+                return self.json_message("empty upload", HTTPStatus.BAD_REQUEST)
+            await hass.async_add_executor_job(spool.seek, 0)
+            try:
+                result = await coordinator.async_upload(folder, name, spool)
+            except HomeAssistantError as err:
+                rejected = "not a complete" in str(err) or "file name" in str(err)
+                return self.json_message(str(err), HTTPStatus.BAD_REQUEST if rejected else HTTPStatus.BAD_GATEWAY)
+        finally:
+            await hass.async_add_executor_job(spool.close)
+        return self.json(result)
+
+
+@callback
+def async_register_api(hass: HomeAssistant) -> None:
+    websocket_api.async_register_command(hass, ws_jobs)
+    websocket_api.async_register_command(hass, ws_subscribe_jobs)
+    websocket_api.async_register_command(hass, ws_printers)
+    hass.http.register_view(ThumbnailView())
+    hass.http.register_view(UploadView())
