@@ -13,8 +13,24 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: FormlabsConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
+    entities: list[ButtonEntity] = [PreheatButton(coordinator)]
     if coordinator.bridge:
-        async_add_entities([PrintNextButton(coordinator)])
+        entities.append(PrintNextButton(coordinator))
+    async_add_entities(entities)
+
+
+class PreheatButton(FormlabsEntity, ButtonEntity):
+    """Start the printer's resin preheat routine."""
+
+    def __init__(self, coordinator: FormlabsCoordinator) -> None:
+        super().__init__(coordinator, "preheat")
+
+    @property
+    def available(self) -> bool:
+        return super().available and not self.coordinator.data.active
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_preheat()
 
 
 class PrintNextButton(FormlabsEntity, ButtonEntity):

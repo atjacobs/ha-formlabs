@@ -429,6 +429,24 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
             raise HomeAssistantError(f"Could not move {name}: {err}") from err
         await self.async_refresh_queue()
 
+    # -- preheat ---------------------------------------------------------------------------
+    PREHEAT_ERRORS = {
+        "IDLE_ROUTINE_PRECONDITION": "The printer declined to preheat right now. Check its screen for a warning "
+        "(for example tank debris) and that a tank with resin is in place.",
+        "IDLE_ROUTINE_NOT_IDLE": "The printer is busy; it can only preheat while idle.",
+        "IDLE_ROUTINE_NOT_FOUND": "This printer's firmware has no preheat routine.",
+    }
+
+    async def async_preheat(self) -> None:
+        """Ask the printer to warm its resin (the routine PreForm starts before a print)."""
+        try:
+            await self.client.call("START_IDLE_ROUTINE", {"routineName": "PreheatPrinter"})
+        except FormlabsProtocolError as err:
+            reason = next((msg for code, msg in self.PREHEAT_ERRORS.items() if code in str(err)), str(err))
+            raise HomeAssistantError(reason) from err
+        _LOGGER.info("%s: preheat started", self.alias)
+        await self.async_request_refresh()
+
     # -- camera ----------------------------------------------------------------------------
     async def async_snapshot(self) -> bytes:
         return await self.camera_client.get_snapshot()

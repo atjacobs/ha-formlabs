@@ -55,7 +55,7 @@ available.
 
 ### 1. The integration (HACS)
 
-1. HACS → ⋮ → *Custom repositories* → add this repository's URL as an *Integration*.
+1. HACS → ⋮ → *Custom repositories* → add `https://github.com/atjacobs/ha-formlabs` as an *Integration*.
 2. Install **Formlabs (Local)** and restart Home Assistant.
 3. *Settings → Devices & services → Add integration → Formlabs (Local)*, and enter the
    printer's IP address. Give the printer a DHCP reservation so the address stays put.
@@ -113,6 +113,8 @@ Put `.form` files in the queue in any of these ways:
 | `image.<printer>_job_thumbnail` | Thumbnail of the current job, or of the last one. |
 | `event.<printer>_print_event` | Fires on every event below. |
 | `button.<printer>_print_next_in_queue` | Prints the oldest file in the queue (bridge). |
+| `button.<printer>_preheat` | Starts the printer's resin preheat routine (the one PreForm starts before a print). |
+| `binary_sensor.<printer>_heating` | On while the printer reports it is preheating. |
 
 ## Events
 
@@ -214,6 +216,16 @@ The **jobs card** has three tabs:
 | `formlabs_local.delete_file`, `formlabs_local.move_file` | Manage the bridge's files. |
 | `formlabs_local.remove_history` | One entry (`history_id`) or `all: true`. |
 | `formlabs_local.refresh_queue` | Reload the file lists now (they refresh every minute anyway). |
+| `formlabs_local.preheat` | Same as the preheat button. |
+
+**The queue is a staging area, not the printer's own queue.** The Form 4 keeps its
+own list of uploaded jobs, but the local protocol has no way to read it. Files in the
+bridge's queue have not reached the printer yet. *Print* uploads the job to the
+printer, and the printer then reacts as it would to an upload from PreForm: it
+preheats if that setting is on, and waits for you to confirm on its screen if remote
+printing requires that. To warm the resin earlier, use **Preheat**. The printer can
+decline that (`precondition` error), for example while it shows a warning such as
+tank debris.
 
 By default a file that is printed from the queue moves to the archive, so the queue
 only holds what is still to print. You can change this in the integration options.
@@ -231,6 +243,8 @@ entries to keep (default 100).
   happens. Prints started from PreForm or the printer's screen are recorded too. They
   get a thumbnail and *print again* when a file with the same name is in the bridge's
   queue or archive.
+- **No temperature reading.** The local protocol reports whether the printer is
+  preheating, not resin or tank temperature.
 - **No pause or cancel from Home Assistant.** The protocol has `ABORT_JOB` and
   `RESUME_JOB`, but their parameters are not known, and guessing on a real printer is
   not worth the risk.

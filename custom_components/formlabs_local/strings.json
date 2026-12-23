@@ -182,6 +182,9 @@
     "button": {
       "print_next": {
         "name": "Print next in queue"
+      },
+      "preheat": {
+        "name": "Preheat"
       }
     }
   },
@@ -301,6 +304,16 @@
     "refresh_queue": {
       "name": "Refresh queue",
       "description": "Reload the file lists from the bridge.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "The Formlabs printer."
+        }
+      }
+    },
+    "preheat": {
+      "name": "Preheat",
+      "description": "Ask the printer to warm its resin, as PreForm does before a print. The printer may decline (for example while it shows a warning).",
       "fields": {
         "device_id": {
           "name": "Printer",

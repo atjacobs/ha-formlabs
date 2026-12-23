@@ -68,3 +68,6 @@ remove_history:
 refresh_queue:
   fields:
     device_id: *device
+preheat:
+  fields:
+    device_id: *device

@@ -8,7 +8,7 @@
  * dashboard resource. No build step, no dependencies.
  */
 const DOMAIN = "formlabs_local";
-const VERSION = "0.1.2";
+const VERSION = "0.2.0";
 
 const ACTIVE = new Set(["preparing", "preheating", "preprint", "printing", "pausing", "paused", "aborting"]);
 const STATE_COLORS = {
@@ -196,7 +196,18 @@ class FormlabsPrintCard extends HTMLElement {
     root.addEventListener("click", (ev) => this._onClick(ev));
   }
 
-  _onClick(ev) {
+  async _onClick(ev) {
+    const action = ev.target.closest("[data-action=preheat]");
+    if (action) {
+      const entityId = deviceEntities(this._hass, this._config.device_id || firstFormlabsDevice(this._hass)).preheat;
+      try {
+        await this._hass.callService("button", "press", { entity_id: entityId });
+        toast(this, "Preheating");
+      } catch (err) {
+        toast(this, err.message || String(err));
+      }
+      return;
+    }
     const target = ev.target.closest("[data-view],[data-more]");
     if (!target) return;
     if (target.dataset.view) {
@@ -243,8 +254,11 @@ class FormlabsPrintCard extends HTMLElement {
       const look = ACTIVITY[a] || { icon: "mdi:information-outline", color: "var(--secondary-text-color)", label: a };
       return `<span class="chip" style="background:${look.color}" title="${esc(look.label)}" data-more="${esc(a === "heating" && e.heating ? e.heating : e.status)}"><ha-icon icon="${look.icon}" style="--mdc-icon-size:14px"></ha-icon>${esc(look.label)}</span>`;
     }).join("");
+    const canPreheat = e.preheat && hass.states[e.preheat]?.state !== "unavailable" && !activity.includes("heating");
+    const preheatBtn = canPreheat && this._config.show_preheat !== false
+      ? `<button class="icon" title="Preheat resin" data-action="preheat"><ha-icon icon="mdi:fire"></ha-icon></button>` : "";
     root.querySelector(".header").innerHTML = `
-      <div class="title" data-more="${esc(e.status)}">${esc(title)}</div>${activityChips}
+      <div class="title" data-more="${esc(e.status)}">${esc(title)}</div>${preheatBtn}${activityChips}
       <span class="chip" style="background:${color}" data-more="${esc(e.status)}">${esc(stateLabel(hass, e.status, state))}</span>`;
 
     // problems
@@ -678,11 +692,12 @@ class FormlabsPrintCardEditor extends FormlabsEditorBase {
     { name: "camera_refresh", selector: { number: { min: 2, max: 120, unit_of_measurement: "s", mode: "box" } } },
     { name: "show_camera", selector: { boolean: {} } },
     { name: "show_materials", selector: { boolean: {} } },
+    { name: "show_preheat", selector: { boolean: {} } },
   ];
 
   static labels = {
     device_id: "Printer", title: "Title", default_view: "Picture", camera_refresh: "Snapshot refresh",
-    show_camera: "Show camera", show_materials: "Show materials",
+    show_camera: "Show camera", show_materials: "Show materials", show_preheat: "Show preheat button",
   };
 }
 
@@ -711,7 +726,7 @@ for (const card of [
   { type: "formlabs-jobs-card", name: "Formlabs jobs", description: "Queue, history and archive of .form jobs, with print buttons." },
 ]) {
   if (!window.customCards.some((c) => c.type === card.type)) {
-    window.customCards.push({ ...card, preview: true, documentationURL: "https://github.com/OWNER/ha-formlabs-local" });
+    window.customCards.push({ ...card, preview: true, documentationURL: "https://github.com/atjacobs/ha-formlabs" });
   }
 }
 console.info(`%c FORMLABS-CARDS %c ${VERSION} `, "color:#fff;background:#f37021;font-weight:700", "color:#f37021;background:#fff");

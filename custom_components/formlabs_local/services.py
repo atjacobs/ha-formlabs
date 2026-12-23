@@ -56,6 +56,7 @@ SCHEMAS = {
         vol.Optional(ATTR_ALL, default=False): cv.boolean,
     }),
     "refresh_queue": vol.Schema(BASE),
+    "preheat": vol.Schema(BASE),
 }
 
 
@@ -103,6 +104,8 @@ def async_register_services(hass: HomeAssistant) -> None:
                 await coordinator.async_remove_history(None if data[ATTR_ALL] else data[ATTR_HISTORY_ID])
             case "refresh_queue":
                 await coordinator.async_refresh_queue()
+            case "preheat":
+                await coordinator.async_preheat()
         return result if call.return_response else None
 
     for name, schema in SCHEMAS.items():
