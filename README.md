@@ -14,8 +14,9 @@ account is used.
 - **Queue, history and archive**: `.form` files waiting to print, everything that
   printed, and the files that printed. Start a print from the queue, or reprint from
   the history, with one tap.
-- **Thumbnails**: the same render PreForm stores in the `.form` file and the printer
-  shows on its screen, for queued, current and past jobs.
+- **Thumbnails**: the render PreForm stores in the `.form` file (what the printer
+  shows on its screen), for queued, current and past jobs. Files saved without one
+  (desktop PreForm does this) get a render from PreFormServer instead.
 - **Cards**: two Lovelace cards ship with the integration and register themselves:
   a current-print card and a queue/history card.
 

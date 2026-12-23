@@ -34,7 +34,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PREFORM_URL = os.environ.get("PREFORM_URL", "http://preform:44388").rstrip("/")
@@ -48,6 +48,8 @@ PORT = int(os.environ.get("PORT", "44389"))
 BIND = os.environ.get("BIND", "0.0.0.0")
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "1024")) * 1024 * 1024
 CACHE_FILE = os.path.join(JOBS_DIR, ".formlabs-bridge-cache.json")
+# Renders for .form files that carry no thumbnail of their own (e.g. saved by desktop PreForm).
+THUMB_DIR = os.path.join(JOBS_DIR, ".thumbs")
 
 FORM_MAGIC = b"Formlabs Form"
 PNG_START = b"\x89PNG\r\n\x1a\n"
@@ -169,6 +171,62 @@ def extract_thumbnail(path: str) -> bytes | None:
         return head[start : end + len(PNG_END)]
 
 
+def render_path(folder: str, name: str) -> str:
+    return os.path.join(THUMB_DIR, folder, name + ".png")
+
+
+def fresh_render(folder: str, name: str, source: str) -> bytes | None:
+    path = render_path(folder, name)
+    try:
+        if os.path.getmtime(path) >= os.path.getmtime(source):
+            with open(path, "rb") as handle:
+                return handle.read()
+    except OSError:
+        pass
+    return None
+
+
+def render_scene(scene_id: str, folder: str, name: str) -> None:
+    """Have PreFormServer render the loaded scene into THUMB_DIR. Caller holds _preform_lock."""
+    os.makedirs(os.path.join(THUMB_DIR, folder), exist_ok=True)
+    target = f"{PREFORM_JOBS_DIR}/.thumbs/{folder}/{name}.png"
+    preform("POST", f"/scene/{scene_id}/save-screenshot/", {"file": target, "image_size_px": 512}, timeout=300)
+
+
+def thumbnail(folder: str, name: str) -> bytes | None:
+    """The PNG embedded in the file, else a cached render, else render one now."""
+    path = existing(folder, name)
+    png = extract_thumbnail(path)
+    if png:
+        return png
+    png = fresh_render(folder, name, path)
+    if png:
+        return png
+    with _preform_lock:
+        png = fresh_render(folder, name, path)  # another request may have rendered it meanwhile
+        if png:
+            return png
+        scene_id = load_scene(folder, name).get("id")
+        try:
+            render_scene(scene_id, folder, name)
+        finally:
+            if scene_id:
+                delete_scene(scene_id)
+    return fresh_render(folder, name, path)
+
+
+def move_render(folder: str, name: str, to_folder: str | None, to_name: str | None) -> None:
+    src = render_path(folder, name)
+    if not os.path.exists(src):
+        return
+    if to_folder is None:
+        os.remove(src)
+        return
+    os.makedirs(os.path.join(THUMB_DIR, to_folder), exist_ok=True)
+    os.replace(src, render_path(to_folder, to_name))
+    os.utime(render_path(to_folder, to_name))
+
+
 # --- metadata cache --------------------------------------------------------------------
 
 def _load_cache() -> dict:
@@ -208,10 +266,17 @@ def cached_meta(folder: str, name: str, path: str) -> dict | None:
 
 
 def compute_meta(folder: str, name: str) -> dict:
+    path = existing(folder, name)
+    needs_render = extract_thumbnail(path) is None and fresh_render(folder, name, path) is None
     with _preform_lock:
         scene = load_scene(folder, name)
         scene_id = scene.get("id")
         try:
+            if needs_render:
+                try:
+                    render_scene(scene_id, folder, name)
+                except BridgeError as err:
+                    log.info("no render for %s: %s", name, err.message)
             estimate = {}
             try:
                 estimate = preform("POST", f"/scene/{scene_id}/estimate-print-time/", {}, timeout=600)
@@ -321,6 +386,7 @@ def move_file(folder: str, name: str, target_folder: str) -> dict:
     target = unique_target(folder_dir(target_folder), name)
     shutil.move(path, target)
     new_name = os.path.basename(target)
+    move_render(folder, name, target_folder, new_name)
     with _cache_lock:
         entry = _cache.pop(f"{folder}/{name}", None)
         if entry and entry.get("meta") and "error" not in entry["meta"]:
@@ -348,6 +414,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
+        if self.close_connection:
+            # Say so, or a client may reuse the socket and see "server disconnected".
+            self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -409,6 +478,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self._send(201, self._upload(folder, name))
                 if method == "DELETE":
                     os.remove(existing(folder, name))
+                    move_render(folder, name, None, None)
                     with _cache_lock:
                         if _cache.pop(f"{folder}/{name}", None):
                             _save_cache()
@@ -416,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 4:
                 folder, name, action = parts[1], parts[2], parts[3]
                 if action == "thumbnail" and method == "GET":
-                    png = extract_thumbnail(existing(folder, name))
+                    png = thumbnail(folder, name)
                     if png is None:
                         raise BridgeError(HTTPStatus.NOT_FOUND, "no thumbnail in this file")
                     return self._send(200, png, "image/png")

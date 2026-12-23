@@ -24,7 +24,9 @@ class BridgeClient:
         self, method: str, path: str, *, json: Any = None, data: Any = None,
         timeout: float = 30, raw: bool = False, content_type: str | None = None,
     ) -> Any:
-        headers = self._headers()
+        # One connection per call: a pooled keep-alive socket the bridge already
+        # closed would fail the next request (a print) with "server disconnected".
+        headers = {**self._headers(), "Connection": "close"}
         if content_type:
             headers["Content-Type"] = content_type
         try:
@@ -55,7 +57,8 @@ class BridgeClient:
         return await self._request("GET", f"/api/files/{quote(folder, safe='')}")
 
     async def thumbnail(self, folder: str, name: str) -> bytes:
-        return await self._request("GET", self._file(folder, name) + "/thumbnail", raw=True)
+        # May render the file in PreFormServer when it carries no thumbnail.
+        return await self._request("GET", self._file(folder, name) + "/thumbnail", raw=True, timeout=180)
 
     async def upload(self, folder: str, name: str, data: Any) -> dict[str, Any]:
         return await self._request(
