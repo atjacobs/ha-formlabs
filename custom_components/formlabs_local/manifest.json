@@ -19,7 +19,7 @@
     "custom_components.formlabs_local"
   ],
   "requirements": [],
-  "version": "0.3.1",
+  "version": "0.3.2",
   "zeroconf": [
     "_formlabs_formule._tcp.local."
   ]

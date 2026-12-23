@@ -8,7 +8,7 @@
  * dashboard resource. No build step, no dependencies.
  */
 const DOMAIN = "formlabs_local";
-const VERSION = "0.3.1";
+const VERSION = "0.3.2";
 
 const ACTIVE = new Set(["preparing", "preheating", "preprint", "printing", "pausing", "paused", "aborting"]);
 const STATE_COLORS = {

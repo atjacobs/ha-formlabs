@@ -110,7 +110,7 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
     # -- setup / teardown ---------------------------------------------------------------
     async def async_setup(self) -> None:
         stored = await self._store.async_load() or {}
-        self.history = stored.get("history", [])
+        self.history = [j for j in stored.get("history", []) if isinstance(j, dict)]
         self.tracker.load(stored.get("tracker"))
         await self.hass.async_add_executor_job(lambda: self.thumb_dir.mkdir(parents=True, exist_ok=True))
         if self.bridge:
@@ -202,6 +202,7 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
                 self.last_end_statuses = ends
         if finished or event.type == "print_started":
             self._end_statuses = []
+        if finished:
             self._add_history(finished)
         if event.type == "print_started" and self.tracker.job:
             job = self.tracker.job
