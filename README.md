@@ -302,8 +302,13 @@ entries to keep (default 100).
   running and open an issue; the raw packets are in it.
 - **"Printing" means "sent".** The printer may wait for you to confirm on its screen
   before starting, depending on its remote-print settings.
-- Tested with a Form 4 on firmware 1.17.1 and PreFormServer 3.65.2 under
-  preform-linux, and with the fake printer in `tests/`.
+- **The bridge needs PreFormServer 3.64 or later**: it uses the v1 Local API
+  (`/v1/scene/open/`, `/v1/scene/print/`, ...) and runs slow steps as asynchronous
+  operations, so failures come back with PreFormServer's error code and message.
+- A `.form` file holding several print jobs can't be printed from the queue; save
+  each job as its own file.
+- Tested with a Form 4 on firmware 1.17.1 with PreFormServer 3.66.1 (Formlabs' image)
+  and 3.65.2 (preform-linux), and with the fake printer in `tests/`.
 
 ## Development
 
@@ -313,7 +318,7 @@ python3 tests/fake_printer.py --port 3535      # a Form 4 that prints (SIGUSR1 p
 ```
 
 `tests/fake_printer.py` can also be discovered by PreFormServer
-(`POST /discover-devices/ {"ip_address": ...}`) and accepts real jobs. That makes the
+(`POST /v1/device/discover/ {"printer": "<ip>"}`, or `PREFORM_PRINTERS` on the bridge) and accepts real jobs. That makes the
 whole path testable without resin: bridge → PreFormServer → printer → integration →
 events → history.
 

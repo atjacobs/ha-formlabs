@@ -305,6 +305,12 @@ def issue_text(issue: Any) -> str:
     return json.dumps(issue, sort_keys=True, default=str)[:200]
 
 
+def same_guid(a: str | None, b: str | None) -> bool:
+    """Job ids come as {UUID} from the printer and bare UUIDs from PreFormServer's v1 API."""
+    norm = lambda g: (g or "").strip().strip("{}").lower()  # noqa: E731
+    return bool(a and b) and norm(a) == norm(b)
+
+
 @dataclass
 class Job:
     """One print, as seen by the integration (current or in history)."""
@@ -419,7 +425,7 @@ class JobTracker:
         first_seen = prev is None
 
         if status.active:
-            if self.job and status.job_guid and self.job.guid and status.job_guid != self.job.guid:
+            if self.job and status.job_guid and self.job.guid and not same_guid(status.job_guid, self.job.guid):
                 events.append(self._finish(now, "finished"))
             if self.job is None:
                 self.job = self._new_job(status, now)

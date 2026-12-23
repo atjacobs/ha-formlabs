@@ -34,7 +34,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PREFORM_URL = os.environ.get("PREFORM_URL", "http://preform:44388").rstrip("/")
@@ -77,38 +77,103 @@ class BridgeError(Exception):
 
 # --- PreFormServer -----------------------------------------------------------------
 
-def preform(method: str, path: str, body: dict | None = None, timeout: float = 120) -> dict:
+# PreFormServer's v1 Local API (PreForm 3.64 and later):
+# https://developer.formlabs.com/api-reference/
+OPERATION_POLL_S = 0.5
+
+
+def _error_text(path: str, envelope: object, fallback: str) -> str:
+    """'<code>: <message>' from a v1 error envelope {"error": {"code", "message"}}."""
+    error = envelope.get("error") if isinstance(envelope, dict) else None
+    if isinstance(error, dict) and (error.get("code") or error.get("message")):
+        code, message = error.get("code"), error.get("message")
+        return f"PreFormServer {path}: {message or code}" + (f" ({code})" if code and message else "")
+    return f"PreFormServer {path}: {fallback}"
+
+
+def preform_raw(method: str, path: str, body: dict | None = None, timeout: float = 120) -> tuple[int, dict]:
     data = None if body is None else json.dumps(body).encode()
     req = urllib.request.Request(PREFORM_URL + path, data=data, method=method)
     if data is not None:
         req.add_header("Content-Type", "application/json")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read()
+            status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as err:
-        detail = err.read().decode("utf-8", "replace")[:500]
+        detail = err.read().decode("utf-8", "replace")[:2000]
         try:
-            detail = json.loads(detail).get("error", {}).get("message", detail)
-        except (ValueError, AttributeError):
-            pass
-        raise BridgeError(HTTPStatus.BAD_GATEWAY, f"PreFormServer {path}: {detail}") from err
+            envelope = json.loads(detail)
+        except ValueError:
+            envelope = None
+        raise BridgeError(HTTPStatus.BAD_GATEWAY, _error_text(path.split("?")[0], envelope, detail[:500] or str(err))) from err
     except (urllib.error.URLError, OSError) as err:
         raise BridgeError(HTTPStatus.BAD_GATEWAY, f"PreFormServer unreachable: {err}") from err
     if not raw:
-        return {}
+        return status, {}
     try:
-        return json.loads(raw)
+        return status, json.loads(raw)
     except ValueError:
-        return {}
+        return status, {}
+
+
+def preform(method: str, path: str, body: dict | None = None, timeout: float = 120) -> dict:
+    return preform_raw(method, path, body, timeout)[1]
+
+
+def preform_op(path: str, body: dict, timeout: float) -> dict:
+    """Run a long call as an asynchronous operation and wait for its result.
+
+    Avoids the server's 600 s limit on synchronous calls and returns the
+    operation's error envelope (code and message) when it fails.
+    """
+    status, reply = preform_raw("POST", f"{path}?async=true", body, timeout=60)
+    operation_id = reply.get("operation_id")
+    if status != HTTPStatus.ACCEPTED or not operation_id:
+        return reply  # finished synchronously
+    deadline = time.monotonic() + timeout
+    while True:
+        op = preform("GET", f"/v1/operation/get/?operation_id={operation_id}&mode=oneshot", timeout=30)
+        state = op.get("status")
+        if state == "SUCCEEDED":
+            return op.get("result") or {}
+        if state in ("FAILED", "CANCELED"):
+            raise BridgeError(HTTPStatus.BAD_GATEWAY, _error_text(path, op.get("result"), state.lower()))
+        if state != "IN_PROGRESS":
+            raise BridgeError(HTTPStatus.BAD_GATEWAY, f"PreFormServer {path}: unexpected operation status {state!r}")
+        if time.monotonic() > deadline:
+            try:  # don't leave it running; not every operation can be canceled
+                preform("POST", "/v1/operation/cancel/", {"operation_id": operation_id}, timeout=30)
+            except BridgeError:
+                pass
+            raise BridgeError(HTTPStatus.GATEWAY_TIMEOUT, f"PreFormServer {path}: no result after {timeout:.0f} s")
+        time.sleep(OPERATION_POLL_S)
 
 
 def load_scene(folder: str, name: str) -> dict:
-    return preform("POST", "/load-form/", {"file": preform_path(folder, name)}, timeout=600)
+    """Open a .form file; return its (first) scene's full state plus ``scene_count``.
+
+    A .form file can hold several print jobs, each opened as its own scene. All
+    but the first are deleted right away; ``scene_count`` tells the caller.
+    """
+    opened = preform_op("/v1/scene/open/", {"file": preform_path(folder, name)}, timeout=600)
+    scene_ids = [s.get("scene_id") for s in opened.get("scenes") or [] if s.get("scene_id")]
+    if not scene_ids:
+        raise BridgeError(HTTPStatus.UNPROCESSABLE_ENTITY, f"{name} holds no print job")
+    for extra in scene_ids[1:]:
+        delete_scene(extra)
+    try:
+        scene = preform("POST", "/v1/scene/get/", {"scene_id": scene_ids[0]}, timeout=120)
+    except BridgeError:
+        delete_scene(scene_ids[0])
+        raise
+    scene.setdefault("id", scene_ids[0])
+    scene["scene_count"] = len(scene_ids)
+    return scene
 
 
 def delete_scene(scene_id: str) -> None:
     try:
-        preform("DELETE", f"/scene/{scene_id}/", timeout=60)
+        preform("DELETE", "/v1/scene/delete/", {"scene_id": scene_id}, timeout=60)
     except BridgeError as err:
         log.warning("could not delete scene %s: %s", scene_id, err.message)
 
@@ -193,7 +258,7 @@ def render_scene(scene_id: str, folder: str, name: str) -> None:
     """Have PreFormServer render the loaded scene into THUMB_DIR. Caller holds _preform_lock."""
     os.makedirs(os.path.join(THUMB_DIR, folder), exist_ok=True)
     target = f"{PREFORM_JOBS_DIR}/.thumbs/{folder}/{name}.png"
-    preform("POST", f"/scene/{scene_id}/save-screenshot/", {"file": target, "image_size_px": 512}, timeout=300)
+    preform_op("/v1/scene/render/", {"scene_id": scene_id, "file": target, "image_size_px": 512}, timeout=300)
 
 
 def thumbnail(folder: str, name: str) -> bytes | None:
@@ -281,10 +346,17 @@ def compute_meta(folder: str, name: str) -> dict:
                 except BridgeError as err:
                     log.info("no render for %s: %s", name, err.message)
             estimate = {}
-            try:
-                estimate = preform("POST", f"/scene/{scene_id}/estimate-print-time/", {}, timeout=600)
-            except BridgeError as err:
-                log.info("no print time for %s: %s", name, err.message)
+            # The full calculation works for every machine; the fast estimate doesn't
+            # support some (Form 4), so it is only the fallback.
+            for path, call in (
+                ("calculate", lambda: preform_op("/v1/scene/calculate-print-time/", {"scene_id": scene_id}, timeout=900)),
+                ("estimate", lambda: preform("POST", "/v1/scene/estimate-print-time/", {"scene_id": scene_id}, timeout=600)),
+            ):
+                try:
+                    estimate = call()
+                    break
+                except BridgeError as err:
+                    log.info("no print time for %s (%s): %s", name, path, err.message)
         finally:
             if scene_id:
                 delete_scene(scene_id)
@@ -304,6 +376,8 @@ def compute_meta(folder: str, name: str) -> dict:
         "volume_ml": usage.get("volume_ml"),
         "model_count": len(scene.get("models") or []),
         "print_time_s": estimate.get("total_print_time_s"),
+        "preprint_time_s": estimate.get("preprint_time_s"),
+        "job_count": scene.get("scene_count", 1),
     }
 
 
@@ -364,7 +438,14 @@ def do_print(body: dict) -> dict:
         scene = load_scene(folder, name)
         scene_id = scene.get("id")
         try:
-            result = preform("POST", f"/scene/{scene_id}/print/", {"printer": printer, "job_name": job_name}, timeout=1800)
+            if scene.get("scene_count", 1) > 1:
+                raise BridgeError(
+                    HTTPStatus.UNPROCESSABLE_ENTITY,
+                    f"{name} holds {scene['scene_count']} print jobs; save each as its own .form file to print it",
+                )
+            result = preform_op(
+                "/v1/scene/print/", {"scene_id": scene_id, "printer": printer, "job_name": job_name}, timeout=1800
+            )
         finally:
             if scene_id:
                 delete_scene(scene_id)
@@ -463,12 +544,12 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, method: str, parts: list[str]) -> None:
         if parts == ["info"] and method == "GET":
             try:
-                pfs = preform("GET", "/", timeout=10).get("version")
+                pfs = preform("GET", "/v1/", timeout=10).get("version")
             except BridgeError:
                 pfs = None
             return self._send(200, {"version": VERSION, "preform_version": pfs, "folders": list(FOLDERS)})
         if parts == ["devices"] and method == "GET":
-            devices = preform("GET", "/devices/", timeout=60).get("devices", [])
+            devices = preform("GET", "/v1/device/list/", timeout=60).get("devices", [])
             return self._send(200, [d for d in devices if d.get("connection_type") != "VIRTUAL"])
         if parts == ["print"] and method == "POST":
             return self._send(200, do_print(self._json_body()))
@@ -542,7 +623,7 @@ def discover_worker() -> None:
     while True:
         for ip in PRINTERS:
             try:
-                found = preform("POST", "/discover-devices/", {"timeout_seconds": 20, "ip_address": ip}, timeout=60)
+                found = preform("POST", "/v1/device/discover/", {"timeout_seconds": 20, "printer": ip}, timeout=60)
                 names = [d.get("id") for d in found.get("devices", []) if d.get("ip_address") == ip]
                 log.debug("discover %s: %s", ip, names or "not found")
                 if not names:

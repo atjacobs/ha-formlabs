@@ -194,3 +194,9 @@ def test_find_reasons():
         "v4.state_print.substate_aborting.detail.message: Debris detected",
     ]
     assert S.find_reasons({"v4": {"printer_error": 0, "abort_reason": "ABORT_REASON_NONE"}}) == []
+
+
+def test_same_guid():
+    assert S.same_guid("{394DB0BD-0971-4ccf-b640-f13b5e7b744c}", "394db0bd-0971-4ccf-b640-f13b5e7b744c")
+    assert not S.same_guid("{394db0bd-0971-4ccf-b640-f13b5e7b744c}", "{11111111-0971-4ccf-b640-f13b5e7b744c}")
+    assert not S.same_guid(None, "394db0bd-0971-4ccf-b640-f13b5e7b744c")
