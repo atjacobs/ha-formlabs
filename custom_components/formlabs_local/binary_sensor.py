@@ -37,6 +37,11 @@ BINARY_SENSORS: tuple[FormlabsBinaryDescription, ...] = (
         attrs=lambda c: {"issues": [issue_text(i) for i in c.data.issues], "printer_error": c.data.printer_error},
     ),
     FormlabsBinaryDescription(
+        key="heating", device_class=BinarySensorDeviceClass.HEAT,
+        value=lambda c: c.data.heating,
+        attrs=lambda c: {"routine": c.data.routine, "activity": c.data.activity},
+    ),
+    FormlabsBinaryDescription(
         key="ready_to_print", value=lambda c: c.data.ready_to_print == "ready",
         attrs=lambda c: {"ready_to_print": c.data.ready_to_print, "build_platform": c.data.build_platform},
     ),

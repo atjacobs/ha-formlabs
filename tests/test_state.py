@@ -172,3 +172,14 @@ def test_error_code_alone_has_message():
     events = feed_all(t, [idle(), st, st])
     assert [e.type for e in events] == ["printer_error"]
     assert events[0].data["message"] == "printer error 77" and events[0].data["code"] == 77
+
+
+def test_preheating_activity():
+    v4 = {**V4_IDLE, "state_idle": {"current_routine": "IDLE_ROUTINE_NONE",
+                                    "flags": {"is_preheating": True, "is_mixing": False, "is_sleeping": False},
+                                    "substate_ready_to_print": {}}}
+    st = S.parse_status(V1_IDLE, V3_IDLE, v4)
+    assert st.state == "ready" and st.heating and st.activity == ["heating"]
+    st = S.parse_status(V1_IDLE, V3_IDLE, {**V4_IDLE, "state_idle": {"current_routine": "IDLE_ROUTINE_PREHEAT_PRINTER"}})
+    assert st.heating
+    assert not idle().heating and idle().activity == []

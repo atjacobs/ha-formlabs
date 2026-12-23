@@ -143,6 +143,9 @@
       },
       "remote_print": {
         "name": "Remote print enabled"
+      },
+      "heating": {
+        "name": "Heating"
       }
     },
     "camera": {

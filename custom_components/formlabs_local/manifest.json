@@ -10,6 +10,6 @@
   "issue_tracker": "https://github.com/OWNER/ha-formlabs-local/issues",
   "loggers": ["custom_components.formlabs_local"],
   "requirements": [],
-  "version": "0.1.0",
+  "version": "0.1.2",
   "zeroconf": ["_formlabs_formule._tcp.local."]
 }

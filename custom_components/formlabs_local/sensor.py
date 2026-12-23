@@ -61,6 +61,7 @@ def _status_attrs(c: FormlabsCoordinator) -> dict[str, Any]:
         "substate": s.substate,
         "routine": s.routine,
         "ready_to_print": s.ready_to_print,
+        "activity": s.activity,
         "build_platform": s.build_platform,
         "issues": [issue_text(i) for i in s.issues],
         "printer_error": s.printer_error,

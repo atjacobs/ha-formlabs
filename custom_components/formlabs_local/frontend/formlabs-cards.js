@@ -8,7 +8,7 @@
  * dashboard resource. No build step, no dependencies.
  */
 const DOMAIN = "formlabs_local";
-const VERSION = "0.1.0";
+const VERSION = "0.1.2";
 
 const ACTIVE = new Set(["preparing", "preheating", "preprint", "printing", "pausing", "paused", "aborting"]);
 const STATE_COLORS = {
@@ -18,6 +18,12 @@ const STATE_COLORS = {
   aborting: "var(--warning-color, #ffa600)", finished: "var(--success-color, #43a047)",
   ready: "var(--success-color, #43a047)", error: "var(--error-color, #db4437)",
   offline: "var(--disabled-text-color, #9e9e9e)",
+};
+const ACTIVITY = {
+  heating: { icon: "mdi:fire", color: "var(--state-climate-heat-color, #ff8100)", label: "Heating" },
+  mixing: { icon: "mdi:rotate-right", color: "var(--info-color, #039be5)", label: "Mixing" },
+  dispensing: { icon: "mdi:water", color: "var(--info-color, #039be5)", label: "Filling" },
+  sleeping: { icon: "mdi:sleep", color: "var(--secondary-text-color, #727272)", label: "Asleep" },
 };
 const RESULT_COLORS = {
   finished: "var(--success-color, #43a047)", canceled: "var(--secondary-text-color, #727272)",
@@ -231,8 +237,14 @@ class FormlabsPrintCard extends HTMLElement {
 
     // header
     const color = STATE_COLORS[state] || "var(--secondary-text-color)";
+    const activity = (status?.attributes?.activity || []).filter((a) => a !== "heating" || !e.heating);
+    if (e.heating && st("heating")?.state === "on") activity.unshift("heating");
+    const activityChips = activity.map((a) => {
+      const look = ACTIVITY[a] || { icon: "mdi:information-outline", color: "var(--secondary-text-color)", label: a };
+      return `<span class="chip" style="background:${look.color}" title="${esc(look.label)}" data-more="${esc(a === "heating" && e.heating ? e.heating : e.status)}"><ha-icon icon="${look.icon}" style="--mdc-icon-size:14px"></ha-icon>${esc(look.label)}</span>`;
+    }).join("");
     root.querySelector(".header").innerHTML = `
-      <div class="title" data-more="${esc(e.status)}">${esc(title)}</div>
+      <div class="title" data-more="${esc(e.status)}">${esc(title)}</div>${activityChips}
       <span class="chip" style="background:${color}" data-more="${esc(e.status)}">${esc(stateLabel(hass, e.status, state))}</span>`;
 
     // problems
@@ -454,6 +466,18 @@ class FormlabsJobsCard extends HTMLElement {
     this._root = root;
     root.addEventListener("click", (ev) => this._onClick(ev));
     root.querySelector("input[type=file]").addEventListener("change", (ev) => this._upload(ev.target));
+    // A signed thumbnail link can go stale (e.g. across a Home Assistant restart): sign again, once.
+    root.addEventListener("error", (ev) => {
+      const img = ev.target;
+      if (img?.tagName !== "IMG" || !img.dataset.path) return;
+      const path = img.dataset.path;
+      this._retried = this._retried || new Set();
+      if (this._retried.has(path)) return;
+      this._retried.add(path);
+      signedCache.delete(path);
+      delete this._signed[path];
+      this._sign().then(() => this._render());
+    }, true);
   }
 
   _render() {
@@ -491,7 +515,7 @@ class FormlabsJobsCard extends HTMLElement {
 
   _thumb(item) {
     const url = item.thumbnail && this._signed?.[item.thumbnail];
-    return `<div class="thumb">${url ? `<img loading="lazy" alt="" src="${esc(url)}">` : `<ha-icon icon="mdi:cube-outline"></ha-icon>`}</div>`;
+    return `<div class="thumb">${url ? `<img loading="lazy" alt="" data-path="${esc(item.thumbnail)}" src="${esc(url)}">` : `<ha-icon icon="mdi:cube-outline"></ha-icon>`}</div>`;
   }
 
   _fileRows(files, folder, emptyText) {

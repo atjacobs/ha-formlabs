@@ -160,6 +160,27 @@ class PrinterStatus:
         return self.online and (self.state in ACTIVE_STATES or self.is_printing)
 
     @property
+    def activity(self) -> list[str]:
+        """What the printer is busy with besides printing: heating, mixing, dispensing, sleeping."""
+        if not self.online:
+            return []
+        routine = self.routine or ""
+        out = []
+        if self.flags.get("is_preheating") or "heat" in routine or self.state == "preheating":
+            out.append("heating")
+        if self.flags.get("is_mixing") or "mix" in routine:
+            out.append("mixing")
+        if self.flags.get("is_dispensing") or "dispens" in routine:
+            out.append("dispensing")
+        if self.flags.get("is_sleeping"):
+            out.append("sleeping")
+        return out
+
+    @property
+    def heating(self) -> bool:
+        return "heating" in self.activity
+
+    @property
     def problem(self) -> bool:
         return self.online and (self.state == "error" or bool(self.issues) or bool(self.printer_error))
 
