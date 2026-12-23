@@ -98,7 +98,7 @@ variables:
   message: >-
     {% set parts = [] %}
     {% if job %}{% set parts = parts + [job] %}{% endif %}
-    {% set problem_text = d.message | default(d.error | default('')) %}
+    {% set problem_text = d.message | default(d.error | default(d.reason | default(''))) %}
     {% if problem_text %}{% set parts = parts + [problem_text] %}{% endif %}
     {% if kind == 'print_finished' and duration %}{% set parts = parts + ['took ' ~ duration] %}{% endif %}
     {% if kind == 'print_failed' and d.progress is defined and d.progress is number %}

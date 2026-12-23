@@ -34,7 +34,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 
 TOKEN = os.environ.get("BRIDGE_TOKEN", "")
 PREFORM_URL = os.environ.get("PREFORM_URL", "http://preform:44388").rstrip("/")
@@ -46,6 +46,9 @@ FOLDERS = {
 }
 PORT = int(os.environ.get("PORT", "44389"))
 BIND = os.environ.get("BIND", "0.0.0.0")
+# Printers to (re)discover by IP: PreFormServer in Docker can't see mDNS from another subnet.
+PRINTERS = [p.strip() for p in os.environ.get("PREFORM_PRINTERS", "").split(",") if p.strip()]
+DISCOVER_EVERY_S = int(os.environ.get("DISCOVER_EVERY_S", "600"))
 MAX_UPLOAD = int(os.environ.get("MAX_UPLOAD_MB", "1024")) * 1024 * 1024
 CACHE_FILE = os.path.join(JOBS_DIR, ".formlabs-bridge-cache.json")
 # Renders for .form files that carry no thumbnail of their own (e.g. saved by desktop PreForm).
@@ -534,6 +537,21 @@ class Handler(BaseHTTPRequestHandler):
         self._route("DELETE")
 
 
+def discover_worker() -> None:
+    """Keep PreFormServer aware of printers given by IP (it forgets them on restart)."""
+    while True:
+        for ip in PRINTERS:
+            try:
+                found = preform("POST", "/discover-devices/", {"timeout_seconds": 20, "ip_address": ip}, timeout=60)
+                names = [d.get("id") for d in found.get("devices", []) if d.get("ip_address") == ip]
+                log.debug("discover %s: %s", ip, names or "not found")
+                if not names:
+                    log.warning("printer %s not found by PreFormServer", ip)
+            except BridgeError as err:
+                log.warning("discover %s failed: %s", ip, err.message)
+        time.sleep(DISCOVER_EVERY_S)
+
+
 def main() -> None:
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
     if len(TOKEN) < 16:
@@ -543,6 +561,8 @@ def main() -> None:
     for folder in FOLDERS:
         folder_dir(folder)
     threading.Thread(target=meta_worker, daemon=True).start()
+    if PRINTERS:
+        threading.Thread(target=discover_worker, daemon=True).start()
     for folder in FOLDERS:  # warm the metadata cache
         list_folder(folder)
     server = ThreadingHTTPServer((BIND, PORT), Handler)

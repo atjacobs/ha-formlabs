@@ -183,3 +183,14 @@ def test_preheating_activity():
     st = S.parse_status(V1_IDLE, V3_IDLE, {**V4_IDLE, "state_idle": {"current_routine": "IDLE_ROUTINE_PREHEAT_PRINTER"}})
     assert st.heating
     assert not idle().heating and idle().activity == []
+
+
+def test_find_reasons():
+    raw = {"v1": {"printerIssues": []}, "v4": {"printer_error": 0, "state_print": {"substate_aborting": {
+        "abort_reason": "ABORT_REASON_TANK_DEBRIS", "detail": {"message": "Debris detected"}}}},
+        "v3": {"printerState": "USER_STATE_ABORTING"}}
+    assert S.find_reasons(raw) == [
+        "v4.state_print.substate_aborting.abort_reason: ABORT_REASON_TANK_DEBRIS",
+        "v4.state_print.substate_aborting.detail.message: Debris detected",
+    ]
+    assert S.find_reasons({"v4": {"printer_error": 0, "abort_reason": "ABORT_REASON_NONE"}}) == []

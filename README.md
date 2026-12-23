@@ -39,8 +39,11 @@ account is used.
   `GET_SNAPSHOT`). That part needs nothing but the printer's IP address.
 * **Printing needs PreFormServer**, Formlabs' headless PreForm with its
   [Local API](https://formlabs.com/support/Formlabs-API-downloads-and-release-notes),
-  which turns a `.form` file into layers and uploads them. On Linux,
-  [preform-linux](https://github.com/mkebiclioglu/preform-linux) runs it in Docker.
+  which turns a `.form` file into layers and uploads them. On Linux, Formlabs
+  publishes it as a Docker image,
+  [`formlabs/preform-server`](https://hub.docker.com/r/formlabs/preform-server)
+  (native, about 170 MB of memory). [preform-linux](https://github.com/mkebiclioglu/preform-linux)
+  (Windows build under Wine) works too.
   PreFormServer has no authentication and only loads files from its own disk.
   **formlabs-bridge** (in [`bridge/`](bridge/)) is a small standard-library Python
   service that runs next to it and gives Home Assistant only what it needs, behind a
@@ -68,7 +71,23 @@ Manual install: copy `custom_components/formlabs_local` into your
 
 ### 2. The bridge (for the queue and printing)
 
-On the machine that runs preform-linux:
+**With Formlabs' image** (recommended): `bridge/docker-compose.official.yml` runs
+PreFormServer and the bridge together; PreFormServer gets no published port.
+
+```bash
+cd bridge
+cp .env.example .env
+# BRIDGE_TOKEN: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+# PREFORM_PRINTERS: your printers' IPs; BRIDGE_BIND: this machine's LAN address
+docker compose -f docker-compose.official.yml up -d
+curl http://<lan-ip>:44389/health
+```
+
+The bridge asks PreFormServer to look for each printer in `PREFORM_PRINTERS` at start
+and every 10 minutes, because mDNS discovery rarely reaches a container. Telemetry is
+turned off (`DISABLE_PREFORMSERVER_TELEMETRY=1`).
+
+**With preform-linux**, on the machine that runs it:
 
 ```bash
 cd bridge

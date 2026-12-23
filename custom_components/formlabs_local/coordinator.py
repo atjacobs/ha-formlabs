@@ -41,7 +41,7 @@ from .const import (
     material_name,
 )
 from .protocol import FormlabsConnectionError, FormlabsPrinterClient, FormlabsProtocolError
-from .state import Event, Job, JobTracker, PrinterStatus, parse_status
+from .state import Event, Job, JobTracker, PrinterStatus, find_reasons, parse_status
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -98,6 +98,9 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         self.thumb_dir = Path(hass.config.path(".storage", DOMAIN, entry.entry_id))
         self._failures = 0
         self._unsupported: set[int] = set()
+        # Raw statuses seen while a print was aborting or in error, kept with the job.
+        self._end_statuses: list[dict[str, Any]] = []
+        self.last_end_statuses: list[dict[str, Any]] = []
         self._event_listeners: list[Callable[[Event], None]] = []
         self._unsub_queue: CALLBACK_TYPE | None = None
         self.last_event: Event | None = None
@@ -172,6 +175,13 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         events = self.tracker.feed(status, dt_util.utcnow())
         if status.online and prev_state != status.state:
             _LOGGER.debug("%s: %s -> %s; raw v4 %s", self.alias, prev_state, status.state, status.raw.get("v4"))
+        if status.online and status.state in ("aborting", "error"):
+            snap = {"at": dt_util.utcnow().isoformat(), "state": status.state, **status.raw}
+            if not self._end_statuses or {k: v for k, v in snap.items() if k != "at"} != {
+                k: v for k, v in self._end_statuses[-1].items() if k != "at"
+            }:
+                self._end_statuses = [*self._end_statuses, snap][-5:]
+                _LOGGER.info("%s: printer is %s; full status: %s", self.alias, status.state, snap)
         changed = bool(events) or prev_state != self.tracker.prev_state
         for event in events:
             self._handle_event(event, status)
@@ -181,7 +191,17 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
     def _handle_event(self, event: Event, status: PrinterStatus) -> None:
         data = dict(event.data)
         finished = data.pop("finished_job", None)
-        if finished:
+        if finished and event.type in ("print_canceled", "print_failed"):
+            ends = self._end_statuses
+            reasons = list(dict.fromkeys(r for snap in ends for r in find_reasons(snap)))
+            finished["end_status"] = ends
+            if reasons:
+                data["reason"] = "; ".join(reasons)
+                finished["error"] = finished.get("error") or data["reason"]
+            if ends:
+                self.last_end_statuses = ends
+        if finished or event.type == "print_started":
+            self._end_statuses = []
             self._add_history(finished)
         if event.type == "print_started" and self.tracker.job:
             job = self.tracker.job

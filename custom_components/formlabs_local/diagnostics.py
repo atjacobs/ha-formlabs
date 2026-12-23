@@ -26,6 +26,7 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Formlab
         },
         "tracker": c.tracker.to_dict(),
         "history": c.history[:10],
+        "last_abort_or_error_statuses": c.last_end_statuses,
         "queue": c.queue,
         "bridge_error": c.bridge_error,
     }

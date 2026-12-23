@@ -549,3 +549,28 @@ class JobTracker:
         if status.printer_error:
             return f"printer error {status.printer_error}"
         return None
+
+
+_REASON_KEYS = ("reason", "cause", "abort", "error", "message", "issue", "fault", "description")
+_BORING = {"", "none", "unknown", "0", "false", "printer_error_none", "abort_reason_none", "no_error"}
+
+
+def find_reasons(raw: Any, path: str = "") -> list[str]:
+    """Pull anything that looks like an explanation out of a raw printer status.
+
+    The printer does not document why it aborts a print. When the status has a
+    reason-like field (``abort_reason``, ``error_message``, an issue list) it shows up
+    here as ``key: value``.
+    """
+    out: list[str] = []
+    if isinstance(raw, dict):
+        for key, value in raw.items():
+            here = f"{path}.{key}" if path else str(key)
+            if isinstance(value, (dict, list)):
+                out += find_reasons(value, here)
+            elif any(k in str(key).lower() for k in _REASON_KEYS) and str(value).strip().lower() not in _BORING:
+                out.append(f"{here}: {value}")
+    elif isinstance(raw, list):
+        for index, value in enumerate(raw):
+            out += find_reasons(value, f"{path}[{index}]")
+    return out
