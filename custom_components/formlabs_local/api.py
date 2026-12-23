@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
+from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, FOLDER_ARCHIVE, FOLDER_QUEUE, SIGNAL_JOBS_UPDATED, material_name
 from .coordinator import FormlabsCoordinator
@@ -55,10 +56,30 @@ def jobs_payload(coordinator: FormlabsCoordinator) -> dict[str, Any]:
     current = coordinator.current_job()
     if current and current.get("has_thumbnail"):
         current["thumbnail"] = _thumb_url(entry_id, "job", current["id"])
+    sent = coordinator.tracker.pending_job(dt_util.utcnow())
+    pending = None
+    if sent:
+        file = sent.get("file") or {}
+        pending = {
+            "name": sent.get("job_name"),
+            "sent": sent.get("at"),
+            "file": file or None,
+            "material": material_name(sent.get("material_code")),
+            "print_time_s": sent.get("print_time_s"),
+            "thumbnail": _thumb_url(entry_id, file["folder"], file["name"]) if file.get("name") else None,
+        }
+    status = coordinator.data
     return {
         "entry_id": entry_id,
+        "device_id": coordinator._device_id(),  # noqa: SLF001
         "printer": coordinator.alias,
+        "model": coordinator.model,
         "serial": coordinator.serial,
+        "state": status.state if status else None,
+        "activity": status.activity if status else [],
+        "tank_material_code": status.tank_material if status else None,
+        "tank_material": material_name(status.tank_material) if status else None,
+        "pending": pending,
         "has_bridge": coordinator.bridge is not None,
         "bridge_error": coordinator.bridge_error,
         "current": current,
@@ -123,7 +144,10 @@ def ws_subscribe_jobs(hass: HomeAssistant, connection: websocket_api.ActiveConne
         status = coordinator.data
         # Only send when something the lists show changed, not on every progress tick.
         key = {"current": (job.id, job.has_thumbnail, job.name) if job else None,
-               "state": status.state if status else None}
+               "state": status.state if status else None,
+               "activity": status.activity if status else None,
+               "tank": status.tank_material if status else None,
+               "pending": bool(coordinator.tracker.pending_job(dt_util.utcnow()))}
         if key != last:
             last.clear()
             last.update(key)

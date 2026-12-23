@@ -136,7 +136,7 @@ def test_pending_expires():
     t = S.JobTracker()
     feed_all(t, [idle()])
     t.expect(T0, job_name="Old")
-    t.feed(printing(3_000_000), T0 + timedelta(hours=2))
+    t.feed(printing(3_000_000), T0 + timedelta(hours=4))
     assert t.job.name == "Print" and t.job.source == "printer"
 
 

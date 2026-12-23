@@ -126,7 +126,7 @@ entity. `type` is one of `print_started`, `print_paused`, `print_resumed`,
 `job_name`, `started`, `ended`, `duration_s`, `result`, `progress`, `material`,
 `message`/`error` for problems, and `thumbnail` (a Home Assistant URL path).
 
-Notify when a print is done or something goes wrong:
+The [notifications blueprint](#notifications-blueprint) covers the usual cases. To write your own automation:
 
 ```yaml
 automation:
@@ -192,20 +192,47 @@ printer is idle it shows the last print and how it ended.
 
 ```yaml
 type: custom:formlabs-jobs-card
-device_id: <printer device id>
-tabs: [queue, history, archive]
+device_ids: [<printer device id>, ...]  # optional; default: every Formlabs printer
+tabs: [queue, active, history, archive]
 max_items: 25
 confirm: true                      # ask before printing or deleting
 ```
 
-The **jobs card** has three tabs:
+The **jobs card** has four tabs:
 
 - **Queue**: thumbnails, material, print time, layers and resin volume, with *print*
-  and *delete* buttons, plus an upload button.
-- **History**: the current print with its progress, then past prints with result,
-  date, duration and *print again*.
+  and *delete* buttons, plus an upload button. A file whose resin differs from what
+  is in the printer's tank is flagged.
+- **Active**: what is printing on each printer, with progress, and jobs that were
+  sent but have not started yet (waiting for preheat or confirmation on the printer).
+- **History**: finished, failed and canceled prints with result, date, duration and
+  *print again*.
 - **Archive**: files that have printed, with *print*, *move back to queue* and
   *delete*.
+
+With **more than one printer** the card shows a *Send to* list (printer, state and
+the resin in its tank). Print, print again and upload use the printer chosen there;
+History and Active list every printer. Printers that share one bridge share its
+queue and archive. A single printer card (`device_id: ...`) from older versions
+keeps working.
+
+## Notifications blueprint
+
+[![Import the blueprint](https://my.home-assistant.io/badges/blueprint_import.svg)](https://my.home-assistant.io/create-link/?redirect=blueprint_import&blueprint_url=https%3A%2F%2Fgithub.com%2Fatjacobs%2Fha-formlabs%2Fblob%2Fmain%2Fblueprints%2Fautomation%2Fformlabs_local%2Fprint_notifications.yaml)
+
+`blueprints/automation/formlabs_local/print_notifications.yaml` sends companion-app
+notifications with the job's thumbnail. Choose:
+
+- **Phones**: one or more phones.
+- **Printers**: leave empty for all printers.
+- **Which events**: print finished, failed/canceled, printer errors and issues, and
+  optionally print started and offline/online.
+- **Open when tapped**: a dashboard path to open from the notification.
+
+Problems are sent time-sensitive on iOS, and high priority on Android on a
+*Formlabs problems* channel, so they get through Focus and Do Not Disturb. To try it,
+go to *Developer tools → Events* and fire `formlabs_local_event` with data such as
+`{"type": "print_finished", "printer": "Test", "job_name": "Cube", "duration_s": 3600}`.
 
 ## Services
 

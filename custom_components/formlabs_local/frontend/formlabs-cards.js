@@ -8,7 +8,7 @@
  * dashboard resource. No build step, no dependencies.
  */
 const DOMAIN = "formlabs_local";
-const VERSION = "0.2.1";
+const VERSION = "0.3.0";
 
 const ACTIVE = new Set(["preparing", "preheating", "preprint", "printing", "pausing", "paused", "aborting"]);
 const STATE_COLORS = {
@@ -79,6 +79,14 @@ function deviceEntities(hass, deviceId) {
     if (entry.device_id === deviceId && entry.platform === DOMAIN && entry.translation_key) {
       out[entry.translation_key] = entityId;
     }
+  }
+  return out;
+}
+
+function allFormlabsDevices(hass) {
+  const out = [];
+  for (const entry of Object.values(hass?.entities || {})) {
+    if (entry.platform === DOMAIN && entry.device_id && !out.includes(entry.device_id)) out.push(entry.device_id);
   }
   return out;
 }
@@ -385,17 +393,23 @@ class FormlabsPrintCard extends HTMLElement {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Queue / history card                                                       */
+/* Queue / active / history card, for one printer or several                 */
 /* ------------------------------------------------------------------------- */
+const TAB_NAMES = { queue: "Queue", active: "Active", history: "History", archive: "Archive" };
+
 class FormlabsJobsCard extends HTMLElement {
   static getConfigElement() { return document.createElement("formlabs-jobs-card-editor"); }
 
-  static getStubConfig(hass) { return { device_id: firstFormlabsDevice(hass) }; }
+  static getStubConfig(hass) {
+    const all = allFormlabsDevices(hass);
+    return all.length > 1 ? { device_ids: all } : { device_ids: all.slice(0, 1) };
+  }
 
   setConfig(config) {
-    const tabs = config.tabs || ["queue", "history", "archive"];
+    const tabs = config.tabs || ["queue", "active", "history", "archive"];
     this._config = { max_items: 25, confirm: true, ...config, tabs };
-    this._tab = this._tab && tabs.includes(this._tab) ? this._tab : (config.default_tab && tabs.includes(config.default_tab) ? config.default_tab : tabs[0]);
+    this._tab = this._tab && tabs.includes(this._tab) ? this._tab
+      : (config.default_tab && tabs.includes(config.default_tab) ? config.default_tab : tabs[0]);
     this._resubscribe();
   }
 
@@ -413,35 +427,59 @@ class FormlabsJobsCard extends HTMLElement {
 
   disconnectedCallback() { this._unsubscribe(); }
 
-  _deviceId() { return this._config?.device_id || firstFormlabsDevice(this._hass); }
+  /** Configured printers: device_ids (list), device_id (older configs), or every Formlabs printer. */
+  _deviceIds() {
+    const c = this._config || {};
+    let ids = c.device_ids?.length ? c.device_ids : (c.device_id ? [c.device_id] : allFormlabsDevices(this._hass));
+    return [...new Set(ids.filter(Boolean))];
+  }
 
   _unsubscribe() {
-    if (this._unsub) {
-      this._unsub.then((u) => u()).catch(() => {});
-      this._unsub = null;
-    }
+    for (const unsub of this._unsubs || []) unsub.then((u) => u()).catch(() => {});
+    this._unsubs = [];
     this._subKey = null;
   }
 
   _resubscribe() {
     if (!this._hass || !this._config || !this.isConnected) return;
-    const deviceId = this._deviceId();
-    if (this._subKey === deviceId) return;
+    const ids = this._deviceIds();
+    const key = ids.join(",");
+    if (this._subKey === key) return;
     this._unsubscribe();
-    this._subKey = deviceId;
-    this._error = null;
-    if (!deviceId) { this._render(); return; }
-    this._unsub = this._hass.connection.subscribeMessage(
-      (data) => { this._data = data; this._sign().then(() => this._render()); },
-      { type: `${DOMAIN}/subscribe_jobs`, device_id: deviceId },
-    );
-    this._unsub.catch((err) => { this._error = err.message || String(err); this._render(); });
+    this._subKey = key;
+    this._errors = {};
+    this._data = {};
+    if (!ids.length) { this._render(); return; }
+    this._unsubs = ids.map((deviceId) => {
+      const sub = this._hass.connection.subscribeMessage(
+        (data) => { this._data[deviceId] = data; this._sign().then(() => this._render()); },
+        { type: `${DOMAIN}/subscribe_jobs`, device_id: deviceId },
+      );
+      sub.catch((err) => { this._errors[deviceId] = err.message || String(err); this._render(); });
+      return sub;
+    });
+  }
+
+  /** Printers that have answered, in configured order. */
+  _printers() { return this._deviceIds().map((id) => this._data?.[id]).filter(Boolean); }
+
+  /** Where Print sends jobs, and whose queue/archive is shown. */
+  _target() {
+    const printers = this._printers();
+    if (!printers.length) return null;
+    const chosen = printers.find((p) => p.device_id === this._targetId);
+    if (chosen) return chosen;
+    // Default: the first printer that is ready, else the first one.
+    return printers.find((p) => p.state === "ready" && !p.pending) || printers[0];
   }
 
   async _sign() {
-    const d = this._data;
-    if (!d) return;
-    const items = [...d.queue, ...d.archive, ...d.history, ...(d.current ? [d.current] : [])];
+    const items = [];
+    for (const d of this._printers()) {
+      items.push(...d.queue, ...d.archive, ...d.history);
+      if (d.current) items.push(d.current);
+      if (d.pending) items.push(d.pending);
+    }
     this._signed = this._signed || {};
     await Promise.all(items.filter((i) => i.thumbnail && !this._signed[i.thumbnail]).map(async (i) => {
       this._signed[i.thumbnail] = await signPath(this._hass, i.thumbnail);
@@ -455,6 +493,9 @@ class FormlabsJobsCard extends HTMLElement {
       <style>${SHARED_CSS}
         .tabs { display: flex; gap: 4px; padding: 0 12px 8px; align-items: center; flex-wrap: wrap; }
         .tabs .spacer { flex: 1; }
+        .target { display: flex; align-items: center; gap: 8px; padding: 0 16px 8px; font-size: 0.9em; }
+        .target select { flex: 1; min-width: 0; font: inherit; padding: 4px 8px; border-radius: 8px; border: 1px solid var(--divider-color);
+          background: var(--card-background-color, #fff); color: var(--primary-text-color); }
         .list { display: flex; flex-direction: column; }
         .row { display: flex; gap: 12px; align-items: center; padding: 8px 16px; border-top: 1px solid var(--divider-color); }
         .row.current { background: rgba(3, 155, 229, 0.06); }
@@ -464,6 +505,7 @@ class FormlabsJobsCard extends HTMLElement {
         .info { flex: 1; min-width: 0; }
         .info .name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .info .meta { font-size: 0.85em; color: var(--secondary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+        .info .warn { font-size: 0.85em; color: var(--warning-color, #ffa600); }
         .actions { display: flex; flex: none; }
         .bar { height: 4px; margin-top: 4px; }
         .busy { opacity: 0.5; pointer-events: none; }
@@ -473,12 +515,16 @@ class FormlabsJobsCard extends HTMLElement {
       </style>
       <ha-card>
         <div class="header"></div>
+        <div class="target-slot"></div>
         <div class="tabs"></div>
         <div class="content"></div>
         <input type="file" accept=".form">
       </ha-card>`;
     this._root = root;
     root.addEventListener("click", (ev) => this._onClick(ev));
+    root.addEventListener("change", (ev) => {
+      if (ev.target.matches("select[data-target]")) { this._targetId = ev.target.value; this._render(); }
+    });
     root.querySelector("input[type=file]").addEventListener("change", (ev) => this._upload(ev.target));
     // A signed thumbnail link can go stale (e.g. across a Home Assistant restart): sign again, once.
     root.addEventListener("error", (ev) => {
@@ -494,35 +540,75 @@ class FormlabsJobsCard extends HTMLElement {
     }, true);
   }
 
+  _active() {
+    const out = [];
+    for (const d of this._printers()) {
+      if (d.current) out.push({ ...d.current, _printer: d, _kind: "current" });
+      if (d.pending && !d.current) out.push({ ...d.pending, _printer: d, _kind: "pending" });
+    }
+    return out;
+  }
+
+  _history() {
+    const out = [];
+    for (const d of this._printers()) for (const j of d.history) out.push({ ...j, _printer: d });
+    out.sort((a, b) => String(b.ended || b.started).localeCompare(String(a.ended || a.started)));
+    return out;
+  }
+
   _render() {
     if (!this._hass || !this._config) return;
     this._ensureSkeleton();
     const root = this._root;
-    const d = this._data;
-    const title = this._config.title ?? (d ? `${d.printer} jobs` : "Formlabs jobs");
+    const printers = this._printers();
+    const multi = this._deviceIds().length > 1;
+    const target = this._target();
+    const title = this._config.title ?? (multi || !target ? "Formlabs jobs" : `${target.printer} jobs`);
     root.querySelector(".header").innerHTML = `<div class="title">${esc(title)}</div>`;
-    const tabNames = { queue: "Queue", history: "History", archive: "Archive" };
-    const counts = d ? { queue: d.queue.length, history: d.history.length, archive: d.archive.length } : {};
-    const canUpload = d?.has_bridge && this._tab !== "history";
+
+    // printer picker
+    const slot = root.querySelector(".target-slot");
+    if (multi && printers.length > 1 && !["history"].includes(this._tab)) {
+      const opts = printers.map((p) => {
+        const bits = [p.printer, String(p.state || "").replace(/_/g, " "), p.tank_material].filter(Boolean);
+        if (p.pending) bits.push("job waiting");
+        return `<option value="${esc(p.device_id)}" ${p.device_id === target?.device_id ? "selected" : ""}>${esc(bits.join(" · "))}</option>`;
+      }).join("");
+      const current = slot.querySelector("select");
+      // Don't rebuild while the user has the list open.
+      if (!current || current !== root.activeElement) {
+        slot.innerHTML = `<div class="target"><span class="muted">Send to</span><select data-target>${opts}</select></div>`;
+      }
+    } else {
+      slot.innerHTML = "";
+    }
+
+    const active = this._active();
+    const history = this._history();
+    const counts = target ? { queue: target.queue.length, archive: target.archive.length, active: active.length, history: history.length } : {};
+    const canUpload = target?.has_bridge && ["queue", "archive"].includes(this._tab);
     root.querySelector(".tabs").innerHTML = this._config.tabs.map((t) =>
-      `<button class="text ${t === this._tab ? "active" : ""}" data-tab="${t}">${tabNames[t] || t}${counts[t] != null ? ` (${counts[t]})` : ""}</button>`).join("")
+      `<button class="text ${t === this._tab ? "active" : ""}" data-tab="${t}">${TAB_NAMES[t] || t}${counts[t] != null ? ` (${counts[t]})` : ""}</button>`).join("")
       + `<span class="spacer"></span>`
       + (canUpload ? `<button class="icon primary" data-action="upload" title="Upload a .form file"><ha-icon icon="mdi:upload"></ha-icon></button>` : "")
-      + (d?.has_bridge ? `<button class="icon" data-action="refresh" title="Refresh"><ha-icon icon="mdi:refresh"></ha-icon></button>` : "");
+      + (target?.has_bridge ? `<button class="icon" data-action="refresh" title="Refresh"><ha-icon icon="mdi:refresh"></ha-icon></button>` : "");
+
     const content = root.querySelector(".content");
-    if (this._error) { content.innerHTML = `<div class="empty error">${esc(this._error)}</div>`; return; }
-    if (!this._deviceId()) { content.innerHTML = `<div class="empty">Choose a Formlabs printer in the card settings.</div>`; return; }
-    if (!d) { content.innerHTML = `<div class="empty">Loading…</div>`; return; }
-    let html = "";
-    if (d.bridge_error) html += `<div class="note error">Bridge: ${esc(d.bridge_error)}</div>`;
-    if (!d.has_bridge && this._tab !== "history") {
+    const errors = Object.values(this._errors || {});
+    if (!this._deviceIds().length) { content.innerHTML = `<div class="empty">Choose a Formlabs printer in the card settings.</div>`; return; }
+    if (!printers.length) { content.innerHTML = errors.length ? `<div class="empty error">${esc(errors[0])}</div>` : `<div class="empty">Loading…</div>`; return; }
+    let html = errors.map((e) => `<div class="note error">${esc(e)}</div>`).join("");
+    if (target.bridge_error && ["queue", "archive"].includes(this._tab)) html += `<div class="note error">Bridge: ${esc(target.bridge_error)}</div>`;
+    if (!target.has_bridge && ["queue", "archive"].includes(this._tab)) {
       html += `<div class="empty">Set up formlabs-bridge in the integration options to see and print .form files.</div>`;
     } else if (this._tab === "queue") {
-      html += this._fileRows(d.queue, "queue", "The queue is empty. Upload a .form file or drop one in the bridge's queue folder.");
+      html += this._fileRows(target, target.queue, "queue", "The queue is empty. Upload a .form file or drop one in the bridge's queue folder.");
     } else if (this._tab === "archive") {
-      html += this._fileRows(d.archive, "archive", "Nothing archived yet. Printed files land here.");
+      html += this._fileRows(target, target.archive, "archive", "Nothing archived yet. Printed files land here.");
+    } else if (this._tab === "active") {
+      html += this._activeRows(active, multi);
     } else {
-      html += this._historyRows(d);
+      html += this._historyRows(history, multi);
     }
     content.innerHTML = html;
   }
@@ -532,7 +618,7 @@ class FormlabsJobsCard extends HTMLElement {
     return `<div class="thumb">${url ? `<img loading="lazy" alt="" data-path="${esc(item.thumbnail)}" src="${esc(url)}">` : `<ha-icon icon="mdi:cube-outline"></ha-icon>`}</div>`;
   }
 
-  _fileRows(files, folder, emptyText) {
+  _fileRows(target, files, folder, emptyText) {
     if (!files.length) return `<div class="empty">${emptyText}</div>`;
     return `<div class="list">${files.slice(0, this._config.max_items).map((f, index) => {
       const m = f.meta || {};
@@ -544,12 +630,14 @@ class FormlabsJobsCard extends HTMLElement {
       if (m.volume_ml) bits.push(`${m.volume_ml.toFixed(1)} mL`);
       if (!f.meta) bits.push("analyzing…");
       const when = fmtTime(this._hass, new Date(f.modified * 1000).toISOString());
+      const mismatch = m.material_code && target.tank_material_code && m.material_code !== target.tank_material_code
+        ? `<div class="warn">${esc(target.printer)} has ${esc(target.tank_material)} in the tank</div>` : "";
       const busy = this._busy === `${folder}/${f.name}` ? "busy" : "";
       return `<div class="row ${busy}">${this._thumb(f)}
         <div class="info"><div class="name" title="${esc(f.name)}">${folder === "queue" ? `${index + 1}. ` : ""}${esc(f.title)}</div>
-          <div class="meta">${bits.join(" · ")}</div><div class="meta">${esc(when)}</div></div>
+          <div class="meta">${bits.join(" · ")}</div>${mismatch || `<div class="meta">${esc(when)}</div>`}</div>
         <div class="actions">
-          <button class="icon primary" title="Print" data-action="print" data-folder="${folder}" data-name="${esc(f.name)}"><ha-icon icon="mdi:printer-3d"></ha-icon></button>
+          <button class="icon primary" title="Print on ${esc(target.printer)}" data-action="print" data-folder="${folder}" data-name="${esc(f.name)}"><ha-icon icon="mdi:printer-3d"></ha-icon></button>
           ${folder === "archive"
             ? `<button class="icon" title="Move to queue" data-action="move" data-folder="archive" data-to="queue" data-name="${esc(f.name)}"><ha-icon icon="mdi:tray-arrow-up"></ha-icon></button>`
             : ""}
@@ -558,34 +646,48 @@ class FormlabsJobsCard extends HTMLElement {
     }).join("")}</div>`;
   }
 
-  _historyRows(d) {
-    let html = "";
-    const c = d.current;
-    if (c) {
-      const pct = c.progress != null ? Math.round(c.progress) : null;
-      const color = STATE_COLORS[c.state] || STATE_COLORS.printing;
-      html += `<div class="row current">${this._thumb(c)}
-        <div class="info"><div class="name">${esc(c.name)}</div>
-          <div class="meta"><span class="chip" style="background:${color}">${esc(String(c.state || "printing").replace(/_/g, " "))}</span>
-            ${pct != null ? ` ${pct}%` : ""}${c.remaining_s ? ` · ${fmtDuration(c.remaining_s)} left` : ""}</div>
+  _activeRows(active, multi) {
+    if (!active.length) return `<div class="empty">Nothing printing. Jobs show up here from the moment they are sent.</div>`;
+    return `<div class="list">${active.map((j) => {
+      const who = multi ? `${esc(j._printer.printer)} · ` : "";
+      if (j._kind === "pending") {
+        const heating = (j._printer.activity || []).includes("heating") ? " · heating" : "";
+        return `<div class="row current">${this._thumb(j)}
+          <div class="info"><div class="name">${esc(j.name)}</div>
+            <div class="meta">${who}<span class="chip" style="background:${STATE_COLORS.paused}">sent</span>
+              waiting to start${heating} · ${esc(fmtTime(this._hass, j.sent))}</div>
+            <div class="meta">Confirm on the printer's screen if it asks.</div></div></div>`;
+      }
+      const pct = j.progress != null ? Math.round(j.progress) : null;
+      const color = STATE_COLORS[j.state] || STATE_COLORS.printing;
+      const left = j.remaining_s ? ` · ${fmtDuration(j.remaining_s)} left` : "";
+      const layers = j.current_layer != null && j.total_layers ? ` · layer ${j.current_layer}/${j.total_layers}` : "";
+      return `<div class="row current">${this._thumb(j)}
+        <div class="info"><div class="name">${esc(j.name)}</div>
+          <div class="meta">${who}<span class="chip" style="background:${color}">${esc(String(j.state || "printing").replace(/_/g, " "))}</span>
+            ${pct != null ? ` ${pct}%` : ""}${left}${layers}</div>
           ${pct != null ? `<div class="bar"><div style="width:${pct}%"></div></div>` : ""}</div></div>`;
-    }
-    if (!d.history.length && !c) return `<div class="empty">No prints recorded yet. Prints are recorded from when the integration was set up.</div>`;
-    html += d.history.slice(0, this._config.max_items).map((j) => {
+    }).join("")}</div>`;
+  }
+
+  _historyRows(history, multi) {
+    if (!history.length) return `<div class="empty">No finished prints yet. Prints are recorded from when the integration was set up.</div>`;
+    const target = this._target();
+    return `<div class="list">${history.slice(0, this._config.max_items).map((j) => {
       const color = RESULT_COLORS[j.result] || "var(--secondary-text-color)";
       const dur = j.started && j.ended ? fmtDuration((new Date(j.ended) - new Date(j.started)) / 1000) : "";
-      const bits = [fmtTime(this._hass, j.ended || j.started), dur, j.material].filter(Boolean).map(esc);
+      const bits = [multi ? j._printer.printer : null, fmtTime(this._hass, j.ended || j.started), dur, j.material].filter(Boolean).map(esc);
       const busy = this._busy === `history/${j.id}` ? "busy" : "";
+      const where = multi && target ? ` on ${target.printer}` : "";
       return `<div class="row ${busy}">${this._thumb(j)}
         <div class="info"><div class="name">${esc(j.name)}</div>
           <div class="meta"><span class="chip" style="background:${color}">${esc(j.result || "?")}</span> ${bits.join(" · ")}</div>
           ${j.error ? `<div class="meta error">${esc(j.error)}</div>` : ""}</div>
         <div class="actions">
-          <button class="icon primary" title="${j.can_reprint ? "Print again" : "The file for this print is not on the bridge"}" data-action="reprint" data-id="${esc(j.id)}" ${j.can_reprint ? "" : "disabled"}><ha-icon icon="mdi:printer-3d"></ha-icon></button>
-          <button class="icon" title="Remove from history" data-action="forget" data-id="${esc(j.id)}"><ha-icon icon="mdi:close"></ha-icon></button>
+          <button class="icon primary" title="${j.can_reprint ? `Print again${esc(where)}` : "The file for this print is not on the bridge"}" data-action="reprint" data-id="${esc(j.id)}" data-device="${esc(j._printer.device_id)}" ${j.can_reprint ? "" : "disabled"}><ha-icon icon="mdi:printer-3d"></ha-icon></button>
+          <button class="icon" title="Remove from history" data-action="forget" data-id="${esc(j.id)}" data-device="${esc(j._printer.device_id)}"><ha-icon icon="mdi:close"></ha-icon></button>
         </div></div>`;
-    }).join("");
-    return `<div class="list">${html}</div>`;
+    }).join("")}</div>`;
   }
 
   async _onClick(ev) {
@@ -593,39 +695,51 @@ class FormlabsJobsCard extends HTMLElement {
     if (tab) { this._tab = tab.dataset.tab; this._render(); return; }
     const btn = ev.target.closest("[data-action]");
     if (!btn || btn.disabled) return;
-    const { action, folder, name, id, to } = btn.dataset;
-    const deviceId = this._deviceId();
-    const printer = this._data?.printer || "the printer";
-    const call = async (service, data, busyKey, confirmText) => {
-      if (confirmText && this._config.confirm && !window.confirm(confirmText)) return;
+    const { action, folder, name, id, to, device } = btn.dataset;
+    const target = this._target();
+    if (!target) return;
+    const call = async (service, data, deviceId, busyKey, confirmText) => {
+      if (confirmText && this._config.confirm && !window.confirm(confirmText)) return false;
       this._busy = busyKey;
       this._render();
       try {
         await this._hass.callService(DOMAIN, service, { device_id: deviceId, ...data });
-        if (service === "print_job" || service === "reprint") toast(this, `Sent to ${printer}`);
+        return true;
       } catch (err) {
         toast(this, err.message || String(err));
+        return false;
       } finally {
         this._busy = null;
         this._render();
       }
     };
+    const mismatchNote = (materialCode) => (materialCode && target.tank_material_code && materialCode !== target.tank_material_code
+      ? `\n\nHeads up: ${target.printer} has ${target.tank_material} in the tank.` : "");
     switch (action) {
       case "upload": this._root.querySelector("input[type=file]").click(); break;
-      case "refresh": await call("refresh_queue", {}, null); break;
+      case "refresh": await call("refresh_queue", {}, target.device_id, null); break;
       case "print": {
+        const file = [...target.queue, ...target.archive].find((f) => f.folder === folder && f.name === name);
         const title = name.replace(/\.form$/i, "");
-        await call("print_job", { file: name, folder }, `${folder}/${name}`, `Print "${title}" on ${printer}?`);
+        const ok = await call("print_job", { file: name, folder }, target.device_id, `${folder}/${name}`,
+          `Print "${title}" on ${target.printer}?${mismatchNote(file?.meta?.material_code)}`);
+        if (ok) { toast(this, `Sent to ${target.printer}`); this._tab = this._config.tabs.includes("active") ? "active" : this._tab; this._render(); }
         break;
       }
-      case "delete": await call("delete_file", { file: name, folder }, `${folder}/${name}`, `Delete ${name}?`); break;
-      case "move": await call("move_file", { file: name, folder, to }, `${folder}/${name}`); break;
+      case "delete": await call("delete_file", { file: name, folder }, target.device_id, `${folder}/${name}`, `Delete ${name}?`); break;
+      case "move": await call("move_file", { file: name, folder, to }, target.device_id, `${folder}/${name}`); break;
       case "reprint": {
-        const job = this._data.history.find((j) => j.id === id);
-        await call("reprint", { history_id: id }, `history/${id}`, `Print "${job?.name}" again on ${printer}?`);
+        const job = this._history().find((j) => j.id === id && j._printer.device_id === device);
+        if (!job) break;
+        // Same printer: reprint from its history. Another printer: print the same file there.
+        const ok = device === target.device_id
+          ? await call("reprint", { history_id: id }, device, `history/${id}`, `Print "${job.name}" again on ${target.printer}?${mismatchNote(job.material_code)}`)
+          : await call("print_job", { file: job.file.name, folder: job.file.folder, job_name: job.name, keep_in_queue: true },
+            target.device_id, `history/${id}`, `Print "${job.name}" on ${target.printer}?${mismatchNote(job.material_code)}`);
+        if (ok) toast(this, `Sent to ${target.printer}`);
         break;
       }
-      case "forget": await call("remove_history", { history_id: id }, `history/${id}`); break;
+      case "forget": await call("remove_history", { history_id: id }, device, `history/${id}`); break;
       default: break;
     }
   }
@@ -633,14 +747,15 @@ class FormlabsJobsCard extends HTMLElement {
   async _upload(input) {
     const file = input.files && input.files[0];
     input.value = "";
-    if (!file || !this._data) return;
+    const target = this._target();
+    if (!file || !target) return;
     if (!/\.form$/i.test(file.name)) { toast(this, "Choose a PreForm .form file"); return; }
     const folder = this._tab === "archive" ? "archive" : "queue";
     this._busy = "upload";
     toast(this, `Uploading ${file.name}…`);
     try {
       const resp = await this._hass.fetchWithAuth(
-        `/api/${DOMAIN}/${this._data.entry_id}/upload?folder=${folder}&name=${encodeURIComponent(file.name)}`,
+        `/api/${DOMAIN}/${target.entry_id}/upload?folder=${folder}&name=${encodeURIComponent(file.name)}`,
         { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } },
       );
       if (!resp.ok) {
@@ -649,6 +764,12 @@ class FormlabsJobsCard extends HTMLElement {
         throw new Error(msg);
       }
       toast(this, `${file.name} added to the ${folder}`);
+      // Other printers sharing the bridge pick the file up on their next refresh; ask now.
+      for (const p of this._printers()) {
+        if (p.device_id !== target.device_id && p.has_bridge) {
+          this._hass.callService(DOMAIN, "refresh_queue", { device_id: p.device_id }).catch(() => {});
+        }
+      }
     } catch (err) {
       toast(this, err.message || String(err));
     } finally {
@@ -657,7 +778,6 @@ class FormlabsJobsCard extends HTMLElement {
     }
   }
 }
-
 /* ------------------------------------------------------------------------- */
 /* Editors                                                                    */
 /* ------------------------------------------------------------------------- */
@@ -703,15 +823,16 @@ class FormlabsPrintCardEditor extends FormlabsEditorBase {
 
 class FormlabsJobsCardEditor extends FormlabsEditorBase {
   static schema = [
-    { name: "device_id", required: true, selector: { device: { integration: DOMAIN } } },
+    { name: "device_ids", selector: { device: { integration: DOMAIN, multiple: true } } },
     { name: "title", selector: { text: {} } },
     { name: "tabs", selector: { select: { multiple: true, options: [
-      { value: "queue", label: "Queue" }, { value: "history", label: "History" }, { value: "archive", label: "Archive" }] } } },
+      { value: "queue", label: "Queue" }, { value: "active", label: "Active" },
+      { value: "history", label: "History" }, { value: "archive", label: "Archive" }] } } },
     { name: "max_items", selector: { number: { min: 1, max: 500, mode: "box" } } },
     { name: "confirm", selector: { boolean: {} } },
   ];
 
-  static labels = { device_id: "Printer", title: "Title", tabs: "Tabs", max_items: "Items per list", confirm: "Confirm before printing or deleting" };
+  static labels = { device_ids: "Printers (empty: all)", title: "Title", tabs: "Tabs", max_items: "Items per list", confirm: "Confirm before printing or deleting" };
 }
 
 const define = (name, cls) => { if (!customElements.get(name)) customElements.define(name, cls); };
@@ -723,7 +844,7 @@ define("formlabs-jobs-card-editor", FormlabsJobsCardEditor);
 window.customCards = window.customCards || [];
 for (const card of [
   { type: "formlabs-print-card", name: "Formlabs print", description: "Current print with model thumbnail, camera, progress and materials." },
-  { type: "formlabs-jobs-card", name: "Formlabs jobs", description: "Queue, history and archive of .form jobs, with print buttons." },
+  { type: "formlabs-jobs-card", name: "Formlabs jobs", description: "Queue, active jobs, history and archive for one or more printers, with a choice of where to print." },
 ]) {
   if (!window.customCards.some((c) => c.type === card.type)) {
     window.customCards.push({ ...card, preview: true, documentationURL: "https://github.com/atjacobs/ha-formlabs" });

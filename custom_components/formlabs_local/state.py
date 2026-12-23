@@ -344,7 +344,8 @@ class Event:
 class JobTracker:
     """Detect job transitions from successive PrinterStatus snapshots."""
 
-    PENDING_TTL = timedelta(minutes=30)
+    # A sent job may wait on the printer (preheat, confirmation on its screen) before it starts.
+    PENDING_TTL = timedelta(hours=3)
 
     def __init__(self) -> None:
         self.job: Job | None = None
@@ -377,6 +378,16 @@ class JobTracker:
     def expect(self, now: datetime, **job_info: Any) -> None:
         """Remember what was just sent so the next job start is attributed to it."""
         self.pending = {**job_info, "at": now.isoformat()}
+
+    def pending_job(self, now: datetime) -> dict[str, Any] | None:
+        """The job sent from Home Assistant that the printer has not started yet."""
+        pending = self.pending
+        if not pending:
+            return None
+        try:
+            return pending if now - datetime.fromisoformat(pending["at"]) <= self.PENDING_TTL else None
+        except (KeyError, ValueError):
+            return None
 
     def _take_pending(self, now: datetime) -> dict[str, Any] | None:
         pending, self.pending = self.pending, None

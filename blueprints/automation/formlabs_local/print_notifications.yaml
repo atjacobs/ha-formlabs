@@ -1,0 +1,132 @@
+blueprint:
+  name: Formlabs print notifications
+  description: >-
+    Phone notifications from the Formlabs (Local) integration: when a print
+    finishes, fails or is canceled, and when the printer reports an error or
+    issue (for example a resin or tank warning). Problems are sent as
+    time-sensitive (iOS) / high priority (Android) so they get through Focus
+    and Do Not Disturb. The notification shows the job's thumbnail.
+  domain: automation
+  source_url: https://github.com/atjacobs/ha-formlabs/blob/main/blueprints/automation/formlabs_local/print_notifications.yaml
+  input:
+    phones:
+      name: Phones
+      description: Home Assistant companion apps to notify.
+      selector:
+        device:
+          integration: mobile_app
+          multiple: true
+    printers:
+      name: Printers
+      description: Leave empty to notify for every Formlabs printer.
+      default: []
+      selector:
+        device:
+          integration: formlabs_local
+          multiple: true
+    notify_finished:
+      name: Print finished
+      default: true
+      selector:
+        boolean: {}
+    notify_failed:
+      name: Print failed or canceled
+      default: true
+      selector:
+        boolean: {}
+    notify_problems:
+      name: Printer errors and issues
+      default: true
+      selector:
+        boolean: {}
+    notify_started:
+      name: Print started
+      default: false
+      selector:
+        boolean: {}
+    notify_offline:
+      name: Printer offline / back online
+      default: false
+      selector:
+        boolean: {}
+    tap_url:
+      name: Open when tapped
+      description: Dashboard path to open from the notification, e.g. /dashboard-3d/0.
+      default: ""
+      selector:
+        text: {}
+
+mode: queued
+max: 10
+
+triggers:
+  - trigger: event
+    event_type: formlabs_local_event
+
+variables:
+  printers: !input printers
+  phones: !input phones
+  tap_url: !input tap_url
+  wanted:
+    print_finished: !input notify_finished
+    print_failed: !input notify_failed
+    print_canceled: !input notify_failed
+    printer_error: !input notify_problems
+    printer_issue: !input notify_problems
+    print_started: !input notify_started
+    printer_offline: !input notify_offline
+    printer_online: !input notify_offline
+  d: "{{ trigger.event.data }}"
+  kind: "{{ d.type | default('') }}"
+  problem: "{{ kind in ['print_failed', 'printer_error', 'printer_issue', 'printer_offline'] }}"
+  job: "{{ d.job_name | default('') }}"
+  duration: >-
+    {% set s = d.duration_s | default(none) %}
+    {% if s is number %}{{ (s // 3600) | int }}h {{ ((s % 3600) // 60) | int }}m{% endif %}
+  title: >-
+    {% set what = {
+      'print_finished': 'Print finished',
+      'print_failed': 'Print failed',
+      'print_canceled': 'Print canceled',
+      'printer_error': 'Printer error',
+      'printer_issue': 'Needs attention',
+      'print_started': 'Print started',
+      'printer_offline': 'Printer offline',
+      'printer_online': 'Printer back online',
+    } %}
+    {{ d.printer | default('Formlabs') }}: {{ what.get(kind, kind) }}
+  message: >-
+    {% set parts = [] %}
+    {% if job %}{% set parts = parts + [job] %}{% endif %}
+    {% set problem_text = d.message | default(d.error | default('')) %}
+    {% if problem_text %}{% set parts = parts + [problem_text] %}{% endif %}
+    {% if kind == 'print_finished' and duration %}{% set parts = parts + ['took ' ~ duration] %}{% endif %}
+    {% if kind == 'print_failed' and d.progress is defined and d.progress is number %}
+      {% set parts = parts + ['at ' ~ (d.progress | round(0) | int) ~ '%'] %}
+    {% endif %}
+    {% if kind == 'print_started' and d.material is defined and d.material %}{% set parts = parts + [d.material] %}{% endif %}
+    {{ parts | join(' · ') if parts else 'No details from the printer.' }}
+
+conditions:
+  - condition: template
+    value_template: "{{ wanted.get(kind, false) }}"
+  - condition: template
+    value_template: "{{ not printers or d.device_id in printers }}"
+
+actions:
+  - repeat:
+      for_each: "{{ phones }}"
+      sequence:
+        - action: "notify.mobile_app_{{ device_attr(repeat.item, 'name') | slugify }}"
+          continue_on_error: true
+          data:
+            title: "{{ title }}"
+            message: "{{ message }}"
+            data: >-
+              {% set out = {'group': 'formlabs', 'tag': 'formlabs-' ~ (d.device_id | default('printer')) ~ '-' ~ ('problem' if problem else kind)} %}
+              {% if d.thumbnail is defined and d.thumbnail %}{% set out = dict(out, image=d.thumbnail) %}{% endif %}
+              {% if tap_url %}{% set out = dict(out, url=tap_url, clickAction=tap_url) %}{% endif %}
+              {% if problem %}
+                {% set out = dict(out, push={'interruption-level': 'time-sensitive'}, priority='high', ttl=0, channel='Formlabs problems') %}
+              {% endif %}
+              {{ out }}
