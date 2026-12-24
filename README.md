@@ -25,35 +25,35 @@ account is used.
 ## How it works
 
 ```
-                      TCP 35 (status, camera)
- Home Assistant  ───────────────────────────────►  Form 4
-  formlabs_local                                      ▲
-        │  HTTP + token (files, print)                │ TCP 35 (job upload)
-        ▼                                             │
- formlabs-bridge ──── HTTP (loopback/docker) ──► PreFormServer
-        └──────────── shared jobs folder ─────────────┘
+                        TCP 35 (status, camera, preheat)
+ Home Assistant  ─────────────────────────────────────────►  Form 4
+  formlabs_local                                               ▲
+        │ HTTP (Home Assistant's internal network)             │ TCP 35 (job upload)
+        ▼                                                      │
+ PreFormServer app ────────────────────────────────────────────┘
+        └── reads /share/formlabs ◄── the integration keeps queue/ and archive/ there
 ```
 
 * **Monitoring talks to the printer directly** on TCP port 35, the protocol PreForm
-  itself uses, with read-only requests (`GET_INFORMATION`, `GET_STATUS` v1/v3/v4,
-  `GET_SNAPSHOT`). That part needs nothing but the printer's IP address.
+  itself uses (`GET_INFORMATION`, `GET_STATUS` v1/v3/v4, `GET_SNAPSHOT`, plus
+  `START_IDLE_ROUTINE` for preheat). That part needs nothing but the printer's IP address.
 * **Printing needs PreFormServer**, Formlabs' headless PreForm with its
-  [Local API](https://formlabs.com/support/Formlabs-API-downloads-and-release-notes),
-  which turns a `.form` file into layers and uploads them. On Linux, Formlabs
-  publishes it as a Docker image,
-  [`formlabs/preform-server`](https://hub.docker.com/r/formlabs/preform-server)
-  (native, about 170 MB of memory). [preform-linux](https://github.com/mkebiclioglu/preform-linux)
-  (Windows build under Wine) works too.
-  PreFormServer has no authentication and only loads files from its own disk.
-  **formlabs-bridge** (in [`bridge/`](bridge/)) is a small standard-library Python
-  service that runs next to it and gives Home Assistant only what it needs, behind a
-  token: list, upload, delete and move `.form` files in a `queue/` and an `archive/`
-  folder, extract their thumbnails, analyze them (material, layers, volume, print
-  time), and print one.
+  [Local API](https://developer.formlabs.com/api-reference/). The printer only accepts
+  jobs already sliced into layers, and only PreForm can slice a `.form` file. It is a
+  native x86-64 Linux program, so it can't run inside Home Assistant itself; it runs as
+  an **app** next to it ([`preformserver/`](preformserver/) in this repository), built
+  from Formlabs' official image
+  [`formlabs/preform-server`](https://hub.docker.com/r/formlabs/preform-server).
+* **Jobs are files.** Queued and archived `.form` files live in `/share/formlabs/queue`
+  and `/share/formlabs/archive`, which both Home Assistant and the app can read.
+  Uploads go through Home Assistant's own file upload. The integration finds the app by
+  itself; PreFormServer is reachable only on Home Assistant's internal network.
+* **History is kept by the integration** in Home Assistant's `.storage`, like Home
+  Assistant's own Local Calendar and Local To-do keep theirs. It does not depend on the
+  recorder, so it is not purged after 10 days, and it is included in backups.
 
-The bridge is optional. Without it you get every monitoring feature, events and the
-current-print card. History is still recorded, but the queue and printing are not
-available.
+Without the app you get every monitoring feature, events, history and the
+current-print card; only the queue's *print* buttons need PreFormServer.
 
 ## Installation
 
@@ -64,56 +64,45 @@ available.
 3. *Settings → Devices & services → Add integration → Formlabs (Local)*, and enter the
    printer's IP address. Give the printer a DHCP reservation so the address stays put.
    Printers that announce themselves over mDNS are discovered automatically.
-4. On the second step, enter the bridge URL and token (see below), or leave them empty.
 
 Manual install: copy `custom_components/formlabs_local` into your
 `config/custom_components/` and restart.
 
-### 2. The bridge (for the queue and printing)
+### 2. The PreFormServer app (for printing)
 
-**With Formlabs' image** (recommended): `bridge/docker-compose.official.yml` runs
-PreFormServer and the bridge together; PreFormServer gets no published port.
+[![Add repository](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2Fatjacobs%2Fha-formlabs)
 
-```bash
-cd bridge
-cp .env.example .env
-# BRIDGE_TOKEN: python3 -c "import secrets; print(secrets.token_urlsafe(32))"
-# PREFORM_PRINTERS: your printers' IPs; BRIDGE_BIND: this machine's LAN address
-docker compose -f docker-compose.official.yml up -d
-curl http://<lan-ip>:44389/health
-```
+1. *Settings → Apps → App store → ⋮ → Repositories*, add
+   `https://github.com/atjacobs/ha-formlabs`.
+2. Install **PreFormServer** and start it. Home Assistant builds it from Formlabs' image
+   the first time, which takes a few minutes.
+3. That's it: the integration finds the app. Telemetry is turned off.
 
-The bridge asks PreFormServer to look for each printer in `PREFORM_PRINTERS` at start
-and every 10 minutes, because mDNS discovery rarely reaches a container. Telemetry is
-turned off (`DISABLE_PREFORMSERVER_TELEMETRY=1`).
+Supported on **amd64** (x86-64: Intel and AMD machines, most mini PCs). The **aarch64**
+build (Raspberry Pi 4/5, Home Assistant Green and Yellow) is **experimental**: Formlabs
+only publishes PreFormServer for x86-64, so on ARM it runs through the
+[Box64](https://github.com/ptitSeb/box64) translator. See
+[`preformserver/DOCS.md`](preformserver/DOCS.md).
 
-**With preform-linux**, on the machine that runs it:
+### Without Home Assistant OS
 
-```bash
-cd bridge
-cp .env.example .env
-python3 -c "import secrets; print(secrets.token_urlsafe(32))"   # put it in BRIDGE_TOKEN
-# set PREFORM_JOBS_HOST_DIR to preform-linux's jobs directory, e.g. /opt/preform-linux/jobs
-# set BRIDGE_BIND to this machine's LAN address
-docker compose up -d
-curl http://<lan-ip>:44389/health
-```
+On Home Assistant Container or Core, run PreFormServer yourself and share a folder
+between it and Home Assistant. [`preformserver/docker-compose.yml`](preformserver/docker-compose.yml)
+runs Formlabs' image; then set, in the integration's options:
 
-The compose file joins preform-linux's Docker network (`preform-linux_preform`) and
-reaches PreFormServer at `http://preform:44388`, so PreFormServer stays on loopback.
-PreFormServer must know the printer: list it in preform-linux's `PREFORM_PRINTERS`.
+- **PreFormServer URL**, for example `http://192.168.1.10:44388`
+- **Jobs folder**: the folder as Home Assistant sees it, for example `/config/formlabs`
+- **Jobs folder as PreFormServer sees it**, if it is mounted at a different path, for
+  example `/jobs`
 
-Without Docker, run `BRIDGE_TOKEN=... PREFORM_URL=http://127.0.0.1:44388
-JOBS_DIR=/path/to/jobs PREFORM_JOBS_DIR=Z:/path/to/jobs python3 formlabs_bridge.py`.
-`PREFORM_JOBS_DIR` is the same folder as PreFormServer names it; under Wine that is
-`Z:` plus the Linux path.
+PreFormServer has no authentication; publish its port only to Home Assistant's address.
 
-Put `.form` files in the queue in any of these ways:
+### Adding jobs
 
 - the **upload** button on the jobs card
-- saving or copying them into `jobs/queue/` on the bridge host (for example from
-  PreForm, over a network share)
-- `PUT /api/files/queue/<name>.form` on the bridge
+- the `formlabs_local.add_file` action (with a file picker)
+- copying `.form` files into `/share/formlabs/queue/`, for example over the Samba app
+  (the folder is rescanned every 30 seconds)
 
 ## Entities
 
@@ -126,13 +115,13 @@ Put `.form` files in the queue in any of these ways:
 | `sensor.<printer>_job` | Current job name. Attributes give the file it came from and whether it was started from Home Assistant. |
 | `sensor.<printer>_current_layer`, `_total_layers` | When available. |
 | `sensor.<printer>_tank_material`, `_cartridge_material`, `_cartridge_remaining` | Material names (from PreForm's material list) and mL left. |
-| `sensor.<printer>_queue` | Number of files in the queue (bridge). |
+| `sensor.<printer>_queue` | Number of files in the queue. |
 | `sensor.<printer>_last_print` | Last job name; attributes give the result, start and end. |
 | `binary_sensor.<printer>_printing`, `_problem`, `_ready_to_print`, `_online` | |
 | `camera.<printer>_camera` | Build-chamber camera. Each frame is one photo from the printer (about one per second at most); Home Assistant streams them as MJPEG. |
 | `image.<printer>_job_thumbnail` | Thumbnail of the current job, or of the last one. |
 | `event.<printer>_print_event` | Fires on every event below. |
-| `button.<printer>_print_next_in_queue` | Prints the oldest file in the queue (bridge). |
+| `button.<printer>_print_next_in_queue` | Prints the oldest file in the queue (needs PreFormServer). |
 | `button.<printer>_preheat` | Starts the printer's resin preheat routine (the one PreForm starts before a print). |
 | `binary_sensor.<printer>_heating` | On while the printer reports it is preheating. |
 
@@ -231,8 +220,7 @@ The **jobs card** has four tabs:
 
 With **more than one printer** the card shows a *Send to* list (printer, state and
 the resin in its tank). Print, print again and upload use the printer chosen there;
-History and Active list every printer. Printers that share one bridge share its
-queue and archive. A single printer card (`device_id: ...`) from older versions
+History and Active list every printer. All printers share one queue and archive. A single printer card (`device_id: ...`) from older versions
 keeps working.
 
 ## Notifications blueprint
@@ -260,14 +248,15 @@ go to *Developer tools → Events* and fire `formlabs_local_event` with data suc
 | `formlabs_local.print_job` | `device_id`, `file`, `folder` (`queue`/`archive`), optional `job_name`, `keep_in_queue`. Returns the job id. |
 | `formlabs_local.reprint` | `device_id`, `history_id`. |
 | `formlabs_local.print_next` | Oldest file in the queue. |
-| `formlabs_local.delete_file`, `formlabs_local.move_file` | Manage the bridge's files. |
+| `formlabs_local.add_file` | `device_id` (any printer), `upload` (a file picked in the action form), optional `folder`. |
+| `formlabs_local.delete_file`, `formlabs_local.move_file` | Manage files in the jobs folder. |
 | `formlabs_local.remove_history` | One entry (`history_id`) or `all: true`. |
-| `formlabs_local.refresh_queue` | Reload the file lists now (they refresh every minute anyway). |
+| `formlabs_local.refresh_queue` | Rescan the jobs folder now (it is rescanned every 30 seconds anyway). |
 | `formlabs_local.preheat` | Same as the preheat button. |
 
 **The queue is a staging area, not the printer's own queue.** The Form 4 keeps its
 own list of uploaded jobs, but the local protocol has no way to read it. Files in the
-bridge's queue have not reached the printer yet. *Print* uploads the job to the
+queue have not reached the printer yet. *Print* uploads the job to the
 printer, and the printer then reacts as it would to an upload from PreForm: it
 preheats if that setting is on, and waits for you to confirm on its screen if remote
 printing requires that. To warm the resin earlier, use **Preheat**. The printer can
@@ -279,17 +268,18 @@ only holds what is still to print. You can change this in the integration option
 
 ## Options
 
-Bridge URL and token, whether printed files move to the archive, the status poll
+PreFormServer URL (empty: the app), the jobs folder and its path as PreFormServer sees
+it (empty: the defaults), whether printed files move to the archive, the status poll
 interval (default 10 s), the camera frame interval (default 3 s) and how many history
-entries to keep (default 100).
+entries to keep (default 0, meaning all of them).
 
 ## Limitations and notes
 
 - **History starts when you add the integration.** The printer does not expose its
   past prints over the local protocol, so the integration records each print as it
   happens. Prints started from PreForm or the printer's screen are recorded too. They
-  get a thumbnail and *print again* when a file with the same name is in the bridge's
-  queue or archive.
+  get a thumbnail and *print again* when a file with the same name is in the queue or
+  archive.
 - **No temperature reading.** The local protocol reports whether the printer is
   preheating, not resin or tank temperature.
 - **No pause or cancel from Home Assistant.** The protocol has `ABORT_JOB` and
@@ -302,13 +292,18 @@ entries to keep (default 100).
   running and open an issue; the raw packets are in it.
 - **"Printing" means "sent".** The printer may wait for you to confirm on its screen
   before starting, depending on its remote-print settings.
-- **The bridge needs PreFormServer 3.64 or later**: it uses the v1 Local API
+- **PreFormServer 3.64 or later** is needed: the integration uses the v1 Local API
   (`/v1/scene/open/`, `/v1/scene/print/`, ...) and runs slow steps as asynchronous
   operations, so failures come back with PreFormServer's error code and message.
+- **Upgrading from 0.4 (formlabs-bridge):** the bridge is gone. Install the app, then
+  move your `.form` files from the bridge's `jobs/queue` and `jobs/archive` into
+  `/share/formlabs/queue` and `/share/formlabs/archive`. The bridge's
+  `.formlabs-bridge-cache.json` can be copied to `/share/formlabs/.meta.json` and its
+  `.thumbs/` folder along with it, to skip re-analyzing the files.
 - A `.form` file holding several print jobs can't be printed from the queue; save
   each job as its own file.
-- Tested with a Form 4 on firmware 1.17.1 with PreFormServer 3.66.1 (Formlabs' image)
-  and 3.65.2 (preform-linux), and with the fake printer in `tests/`.
+- Tested with a Form 4 on firmware 1.17.1 and PreFormServer 3.66.1 (the app on
+  Home Assistant OS 18.4, amd64), and with the fake printer in `tests/`.
 
 ## Development
 
@@ -318,14 +313,15 @@ python3 tests/fake_printer.py --port 3535      # a Form 4 that prints (SIGUSR1 p
 ```
 
 `tests/fake_printer.py` can also be discovered by PreFormServer
-(`POST /v1/device/discover/ {"printer": "<ip>"}`, or `PREFORM_PRINTERS` on the bridge) and accepts real jobs. That makes the
-whole path testable without resin: bridge → PreFormServer → printer → integration →
-events → history.
+(`POST /v1/device/discover/ {"printer": "<ip>"}`; the integration does this by itself
+before printing) and accepts real jobs. That makes the whole path testable without
+resin: integration → PreFormServer → printer → integration → events → history.
 
 Protocol notes: frames are a little-endian `uint32` JSON length, the JSON, a
 little-endian `uint64` attachment length and the attachment. See
 `custom_components/formlabs_local/protocol.py` and preform-linux's `research/` notes.
-A `.form` file embeds a PNG render of the build platform; the bridge extracts it.
+A `.form` file saved by PreFormServer or recent PreForm embeds a PNG render of the build
+platform; the integration extracts it, and has PreFormServer render one otherwise.
 
 Contributions are welcome. The Formlabs cloud (Dashboard/Fleet Control) API could be
 added as a second source, but this integration deliberately does not need it.

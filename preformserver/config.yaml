@@ -1,0 +1,24 @@
+name: PreFormServer
+version: "3.66.1.681"
+slug: preformserver
+description: Formlabs PreFormServer (headless PreForm), so the Formlabs (Local) integration can print .form files.
+url: https://github.com/atjacobs/ha-formlabs/tree/main/preformserver
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: auto
+# Queued jobs live in /share/formlabs; PreFormServer reads them there and writes renders.
+map:
+  - type: share
+    read_only: false
+environment:
+  DISABLE_PREFORMSERVER_TELEMETRY: "1"
+# Reachable by Home Assistant on the internal network. Off by default: PreFormServer has
+# no authentication. Set a host port only to use it from another computer.
+ports:
+  44388/tcp: null
+ports_description:
+  44388/tcp: PreFormServer API (not needed by Home Assistant)
+watchdog: http://[HOST]:[PORT:44388]/v1/

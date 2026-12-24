@@ -1,0 +1,11 @@
+# Formlabs' official PreFormServer image, unmodified, plus a start script.
+ARG PREFORM_TAG=release-3.66.1.681
+FROM formlabs/preform-server:${PREFORM_TAG}
+
+ENV DISABLE_PREFORMSERVER_TELEMETRY=1 \
+    HOME=/data \
+    DISPLAY=:99
+
+COPY run.sh /run.sh
+RUN chmod 755 /run.sh
+ENTRYPOINT ["/run.sh"]

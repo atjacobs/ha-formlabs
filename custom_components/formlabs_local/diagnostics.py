@@ -6,10 +6,9 @@ from typing import Any
 from homeassistant.components.diagnostics import async_redact_data
 from homeassistant.core import HomeAssistant
 
-from .const import CONF_BRIDGE_TOKEN
 from .coordinator import FormlabsConfigEntry
 
-TO_REDACT = {CONF_BRIDGE_TOKEN, "printerID", "FactoryMACAddress"}
+TO_REDACT = {"printerID", "FactoryMACAddress"}
 
 
 async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: FormlabsConfigEntry) -> dict[str, Any]:
@@ -28,5 +27,12 @@ async def async_get_config_entry_diagnostics(hass: HomeAssistant, entry: Formlab
         "history": c.history[:10],
         "last_abort_or_error_statuses": c.last_end_statuses,
         "queue": c.queue,
-        "bridge_error": c.bridge_error,
+        "library": None if c.library is None else {
+            "jobs_dir": c.library.config.jobs_dir,
+            "server_jobs_dir": c.library.config.server_jobs_dir,
+            "preform_url": c.library.config.preform_url or "(PreFormServer app)",
+            "preform_version": c.library.preform_version,
+            "can_print": c.can_print,
+            "error": c.library_error,
+        },
     }

@@ -65,6 +65,15 @@ remove_history:
       default: false
       selector:
         boolean:
+add_file:
+  fields:
+    device_id: *device
+    upload:
+      required: true
+      selector:
+        file:
+          accept: ".form"
+    folder: *folder
 refresh_queue:
   fields:
     device_id: *device

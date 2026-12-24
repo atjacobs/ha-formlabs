@@ -1,0 +1,25 @@
+# PreFormServer for the Formlabs (Local) integration, without Home Assistant OS.
+# On Home Assistant OS, install the PreFormServer app instead.
+#
+# JOBS_DIR must be the same folder Home Assistant uses as its jobs folder (for example
+# a bind mount of <config>/formlabs). In the integration's options set:
+#   PreFormServer URL:                    http://<this host>:44388
+#   Jobs folder:                          the folder as Home Assistant sees it
+#   Jobs folder as PreFormServer sees it: /jobs
+#
+# PreFormServer has no authentication: publish the port only where Home Assistant
+# can reach it (set BIND to this host's address on a trusted network).
+services:
+  preformserver:
+    image: formlabs/preform-server:release-3.66.1.681
+    container_name: preformserver
+    command: ["--port", "44388"]
+    user: "${PUID:-1000}:${PGID:-1000}"
+    environment:
+      HOME: /tmp
+      DISABLE_PREFORMSERVER_TELEMETRY: "1"
+    volumes:
+      - ${JOBS_DIR:?set JOBS_DIR to the jobs folder}:/jobs
+    ports:
+      - "${BIND:-127.0.0.1}:44388:44388"
+    restart: unless-stopped

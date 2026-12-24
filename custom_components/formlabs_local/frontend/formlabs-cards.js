@@ -8,7 +8,9 @@
  * dashboard resource. No build step, no dependencies.
  */
 const DOMAIN = "formlabs_local";
-const VERSION = "0.4.0";
+const VERSION = "0.5.0";
+// Home Assistant's /api/file_upload takes up to 100 MB; bigger files use the integration's own upload.
+const FILE_UPLOAD_MAX = 100 * 1024 * 1024;
 
 const ACTIVE = new Set(["preparing", "preheating", "preprint", "printing", "pausing", "paused", "aborting"]);
 const STATE_COLORS = {
@@ -586,23 +588,21 @@ class FormlabsJobsCard extends HTMLElement {
     const active = this._active();
     const history = this._history();
     const counts = target ? { queue: target.queue.length, archive: target.archive.length, active: active.length, history: history.length } : {};
-    const canUpload = target?.has_bridge && ["queue", "archive"].includes(this._tab);
+    const canUpload = !!target && ["queue", "archive"].includes(this._tab);
     root.querySelector(".tabs").innerHTML = this._config.tabs.map((t) =>
       `<button class="text ${t === this._tab ? "active" : ""}" data-tab="${t}">${TAB_NAMES[t] || t}${counts[t] != null ? ` (${counts[t]})` : ""}</button>`).join("")
       + `<span class="spacer"></span>`
       + (canUpload ? `<button class="icon primary" data-action="upload" title="Upload a .form file"><ha-icon icon="mdi:upload"></ha-icon></button>` : "")
-      + (target?.has_bridge ? `<button class="icon" data-action="refresh" title="Refresh"><ha-icon icon="mdi:refresh"></ha-icon></button>` : "");
+      + (target ? `<button class="icon" data-action="refresh" title="Refresh"><ha-icon icon="mdi:refresh"></ha-icon></button>` : "");
 
     const content = root.querySelector(".content");
     const errors = Object.values(this._errors || {});
     if (!this._deviceIds().length) { content.innerHTML = `<div class="empty">Choose a Formlabs printer in the card settings.</div>`; return; }
     if (!printers.length) { content.innerHTML = errors.length ? `<div class="empty error">${esc(errors[0])}</div>` : `<div class="empty">Loading…</div>`; return; }
     let html = errors.map((e) => `<div class="note error">${esc(e)}</div>`).join("");
-    if (target.bridge_error && ["queue", "archive"].includes(this._tab)) html += `<div class="note error">Bridge: ${esc(target.bridge_error)}</div>`;
-    if (!target.has_bridge && ["queue", "archive"].includes(this._tab)) {
-      html += `<div class="empty">Set up formlabs-bridge in the integration options to see and print .form files.</div>`;
-    } else if (this._tab === "queue") {
-      html += this._fileRows(target, target.queue, "queue", "The queue is empty. Upload a .form file or drop one in the bridge's queue folder.");
+    if (target.library_error && ["queue", "archive", "history"].includes(this._tab)) html += `<div class="note error">${esc(target.library_error)}</div>`;
+    if (this._tab === "queue") {
+      html += this._fileRows(target, target.queue, "queue", "The queue is empty. Upload a .form file or drop one in the jobs folder's queue.");
     } else if (this._tab === "archive") {
       html += this._fileRows(target, target.archive, "archive", "Nothing archived yet. Printed files land here.");
     } else if (this._tab === "active") {
@@ -637,7 +637,7 @@ class FormlabsJobsCard extends HTMLElement {
         <div class="info"><div class="name" title="${esc(f.name)}">${folder === "queue" ? `${index + 1}. ` : ""}${esc(f.title)}</div>
           <div class="meta">${bits.join(" · ")}</div>${mismatch || `<div class="meta">${esc(when)}</div>`}</div>
         <div class="actions">
-          <button class="icon primary" title="Print on ${esc(target.printer)}" data-action="print" data-folder="${folder}" data-name="${esc(f.name)}"><ha-icon icon="mdi:printer-3d"></ha-icon></button>
+          <button class="icon primary" title="${target.can_print ? `Print on ${esc(target.printer)}` : "Printing needs PreFormServer"}" data-action="print" data-folder="${folder}" data-name="${esc(f.name)}" ${target.can_print ? "" : "disabled"}><ha-icon icon="mdi:printer-3d"></ha-icon></button>
           ${folder === "archive"
             ? `<button class="icon" title="Move to queue" data-action="move" data-folder="archive" data-to="queue" data-name="${esc(f.name)}"><ha-icon icon="mdi:tray-arrow-up"></ha-icon></button>`
             : ""}
@@ -684,7 +684,7 @@ class FormlabsJobsCard extends HTMLElement {
           <div class="meta"><span class="chip" style="background:${color}">${esc(j.result || "?")}</span> ${bits.join(" · ")}</div>
           ${j.error ? `<div class="meta error">${esc(j.error)}</div>` : ""}</div>
         <div class="actions">
-          <button class="icon primary" title="${j.can_reprint ? `Print again${esc(where)}` : "The file for this print is not on the bridge"}" data-action="reprint" data-id="${esc(j.id)}" data-device="${esc(j._printer.device_id)}" ${j.can_reprint ? "" : "disabled"}><ha-icon icon="mdi:printer-3d"></ha-icon></button>
+          <button class="icon primary" title="${j.can_reprint ? `Print again${esc(where)}` : (target && !target.can_print ? "Printing needs PreFormServer" : "The file for this print is no longer in the job library")}" data-action="reprint" data-id="${esc(j.id)}" data-device="${esc(j._printer.device_id)}" ${j.can_reprint ? "" : "disabled"}><ha-icon icon="mdi:printer-3d"></ha-icon></button>
           <button class="icon" title="Remove from history" data-action="forget" data-id="${esc(j.id)}" data-device="${esc(j._printer.device_id)}"><ha-icon icon="mdi:close"></ha-icon></button>
         </div></div>`;
     }).join("")}</div>`;
@@ -753,23 +753,30 @@ class FormlabsJobsCard extends HTMLElement {
     const folder = this._tab === "archive" ? "archive" : "queue";
     this._busy = "upload";
     toast(this, `Uploading ${file.name}…`);
+    const failed = async (resp) => {
+      let msg = `Upload failed (${resp.status})`;
+      try { msg = (await resp.json()).message || msg; } catch (e) { /* not JSON */ }
+      return new Error(msg);
+    };
     try {
-      const resp = await this._hass.fetchWithAuth(
-        `/api/${DOMAIN}/${target.entry_id}/upload?folder=${folder}&name=${encodeURIComponent(file.name)}`,
-        { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } },
-      );
-      if (!resp.ok) {
-        let msg = `Upload failed (${resp.status})`;
-        try { msg = (await resp.json()).message || msg; } catch (e) { /* not JSON */ }
-        throw new Error(msg);
+      let added;
+      if (file.size <= FILE_UPLOAD_MAX) {
+        // Home Assistant's own upload, then the integration moves the file into the job library.
+        const form = new FormData();
+        form.append("file", file);
+        const resp = await this._hass.fetchWithAuth("/api/file_upload", { method: "POST", body: form });
+        if (!resp.ok) throw await failed(resp);
+        const { file_id: fileId } = await resp.json();
+        added = await this._hass.callWS({ type: `${DOMAIN}/add_file`, file_id: fileId, folder, entry_id: target.entry_id });
+      } else {
+        const resp = await this._hass.fetchWithAuth(
+          `/api/${DOMAIN}/${target.entry_id}/upload?folder=${folder}&name=${encodeURIComponent(file.name)}`,
+          { method: "POST", body: file, headers: { "Content-Type": "application/octet-stream" } },
+        );
+        if (!resp.ok) throw await failed(resp);
+        added = await resp.json();
       }
-      toast(this, `${file.name} added to the ${folder}`);
-      // Other printers sharing the bridge pick the file up on their next refresh; ask now.
-      for (const p of this._printers()) {
-        if (p.device_id !== target.device_id && p.has_bridge) {
-          this._hass.callService(DOMAIN, "refresh_queue", { device_id: p.device_id }).catch(() => {});
-        }
-      }
+      toast(this, `${added.name || file.name} added to the ${folder}`);
     } catch (err) {
       toast(this, err.message || String(err));
     } finally {

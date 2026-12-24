@@ -9,30 +9,20 @@
           "host": "Host"
         }
       },
-      "bridge": {
-        "title": "Job queue (optional)",
-        "description": "To see and print .form files from Home Assistant, run formlabs-bridge next to PreFormServer and enter its URL and token. Leave empty to only monitor {name}.",
-        "data": {
-          "bridge_url": "Bridge URL",
-          "bridge_token": "Bridge token"
-        },
-        "data_description": {
-          "bridge_url": "For example http://192.168.1.10:44389",
-          "bridge_token": "BRIDGE_TOKEN from the bridge's .env file"
-        }
-      },
       "reconfigure": {
         "title": "Change printer address",
         "data": {
           "host": "Host"
         }
+      },
+      "confirm": {
+        "title": "Add {name}?",
+        "description": "Monitor {name} and print to it from Home Assistant. Printing needs PreFormServer: install the PreFormServer app, or set its URL in this integration's options afterwards."
       }
     },
     "error": {
       "cannot_connect": "Could not reach a Formlabs printer at that address on port 35.",
-      "unknown_printer": "The printer did not report a serial number.",
-      "bridge_connect": "Could not reach the bridge at that URL.",
-      "bridge_auth": "The bridge rejected the token."
+      "unknown_printer": "The printer did not report a serial number."
     },
     "abort": {
       "already_configured": "This printer is already set up.",
@@ -46,18 +36,26 @@
       "init": {
         "title": "Formlabs options",
         "data": {
-          "bridge_url": "Bridge URL",
-          "bridge_token": "Bridge token",
+          "preform_url": "PreFormServer URL",
+          "jobs_dir": "Jobs folder",
+          "server_jobs_dir": "Jobs folder as PreFormServer sees it",
           "archive_printed": "Move printed files from the queue to the archive",
           "scan_interval": "Status poll interval",
           "camera_interval": "Camera frame interval",
           "history_size": "History entries to keep"
+        },
+        "description": "PreFormServer slices jobs and sends them to the printer. Leave its URL empty to use the PreFormServer app. Jobs are kept in {jobs_dir} unless you choose another folder; PreFormServer must be able to read it.",
+        "data_description": {
+          "preform_url": "Empty: the PreFormServer app. Otherwise, for example http://192.168.1.10:44388",
+          "jobs_dir": "Empty: the default. Holds queue/ and archive/.",
+          "server_jobs_dir": "Only if PreFormServer mounts the folder at a different path, for example /jobs. Empty: the same path.",
+          "history_size": "0 keeps every print."
         }
       }
     },
     "error": {
-      "bridge_connect": "Could not reach the bridge at that URL.",
-      "bridge_auth": "The bridge rejected the token."
+      "preform_connect": "Could not reach PreFormServer at that URL.",
+      "jobs_dir": "Home Assistant can't create or write to that folder."
     }
   },
   "entity": {
@@ -191,7 +189,7 @@
   "services": {
     "print_job": {
       "name": "Print job",
-      "description": "Send a .form file from the bridge's queue or archive to the printer.",
+      "description": "Send a .form file from the queue or archive to the printer.",
       "fields": {
         "device_id": {
           "name": "Printer",
@@ -217,7 +215,7 @@
     },
     "reprint": {
       "name": "Reprint",
-      "description": "Print a job from the history again (needs its file on the bridge).",
+      "description": "Print a job from the history again (needs its file in the job library).",
       "fields": {
         "device_id": {
           "name": "Printer",
@@ -245,7 +243,7 @@
     },
     "delete_file": {
       "name": "Delete file",
-      "description": "Delete a .form file from the bridge.",
+      "description": "Delete a .form file from the jobs folder.",
       "fields": {
         "device_id": {
           "name": "Printer",
@@ -303,7 +301,7 @@
     },
     "refresh_queue": {
       "name": "Refresh queue",
-      "description": "Reload the file lists from the bridge.",
+      "description": "Reload the file lists from the jobs folder.",
       "fields": {
         "device_id": {
           "name": "Printer",
@@ -318,6 +316,24 @@
         "device_id": {
           "name": "Printer",
           "description": "The Formlabs printer."
+        }
+      }
+    },
+    "add_file": {
+      "name": "Add file",
+      "description": "Add an uploaded PreForm .form file to the queue or archive.",
+      "fields": {
+        "device_id": {
+          "name": "Printer",
+          "description": "Any Formlabs printer; all printers share the jobs folder."
+        },
+        "upload": {
+          "name": "File",
+          "description": "The .form file."
+        },
+        "folder": {
+          "name": "Folder",
+          "description": "queue or archive."
         }
       }
     }

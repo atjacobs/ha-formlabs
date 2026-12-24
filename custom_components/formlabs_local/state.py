@@ -326,7 +326,7 @@ class Job:
     progress: float | None = None
     estimated_total_s: float | None = None
     material_code: str | None = None
-    file: dict[str, str] | None = None  # {"folder": ..., "name": ...} on the bridge
+    file: dict[str, str] | None = None  # {"folder": ..., "name": ...} in the job library
     has_thumbnail: bool = False
     source: str = "printer"  # "home_assistant" when started from here
     paused_s: float = 0.0

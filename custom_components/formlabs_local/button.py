@@ -13,10 +13,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: FormlabsConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    entities: list[ButtonEntity] = [PreheatButton(coordinator)]
-    if coordinator.bridge:
-        entities.append(PrintNextButton(coordinator))
-    async_add_entities(entities)
+    async_add_entities([PreheatButton(coordinator), PrintNextButton(coordinator)])
 
 
 class PreheatButton(FormlabsEntity, ButtonEntity):
@@ -41,7 +38,7 @@ class PrintNextButton(FormlabsEntity, ButtonEntity):
 
     @property
     def available(self) -> bool:
-        return super().available and bool(self.coordinator.queue)
+        return super().available and self.coordinator.can_print and bool(self.coordinator.queue)
 
     async def async_press(self) -> None:
         await self.coordinator.async_print_next()

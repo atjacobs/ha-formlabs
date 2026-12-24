@@ -1,11 +1,15 @@
 {
   "domain": "formlabs_local",
   "name": "Formlabs (Local)",
+  "after_dependencies": [
+    "hassio"
+  ],
   "codeowners": [
     "@atjacobs"
   ],
   "config_flow": true,
   "dependencies": [
+    "file_upload",
     "frontend",
     "http",
     "lovelace",
@@ -19,7 +23,7 @@
     "custom_components.formlabs_local"
   ],
   "requirements": [],
-  "version": "0.4.0",
+  "version": "0.5.0",
   "zeroconf": [
     "_formlabs_formule._tcp.local."
   ]

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-import tempfile
+import uuid
 from http import HTTPStatus
 from typing import Any
 from urllib.parse import quote
@@ -20,7 +20,8 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, FOLDER_ARCHIVE, FOLDER_QUEUE, SIGNAL_JOBS_UPDATED, material_name
 from .coordinator import FormlabsCoordinator
-from .services import coordinator_for_device
+from .library import LibraryError
+from .services import async_add_uploaded_file, coordinator_for_device
 
 MAX_UPLOAD = 1024 * 1024 * 1024
 
@@ -41,17 +42,13 @@ def jobs_payload(coordinator: FormlabsCoordinator) -> dict[str, Any]:
             "thumbnail": _thumb_url(entry_id, item["folder"], item["name"]),
         }
 
-    archive_names = {f["name"] for f in coordinator.archive}
-    queue_names = {f["name"] for f in coordinator.queue}
     history = []
     for job in coordinator.history:
-        file = job.get("file") or {}
-        names = queue_names if file.get("folder") == FOLDER_QUEUE else archive_names
         history.append({
             **job,
             "material": material_name(job.get("material_code")),
             "thumbnail": _thumb_url(entry_id, "job", job["id"]) if job.get("has_thumbnail") else None,
-            "can_reprint": bool(coordinator.bridge and file.get("name") in names),
+            "can_reprint": coordinator.can_print and coordinator.has_file(job.get("file")),
         })
     current = coordinator.current_job()
     if current and current.get("has_thumbnail"):
@@ -80,8 +77,8 @@ def jobs_payload(coordinator: FormlabsCoordinator) -> dict[str, Any]:
         "tank_material_code": status.tank_material if status else None,
         "tank_material": material_name(status.tank_material) if status else None,
         "pending": pending,
-        "has_bridge": coordinator.bridge is not None,
-        "bridge_error": coordinator.bridge_error,
+        "can_print": coordinator.can_print,
+        "library_error": coordinator.library_error,
         "current": current,
         "queue": [file_item(f) for f in coordinator.queue],
         "archive": [file_item(f) for f in coordinator.archive],
@@ -179,7 +176,7 @@ def ws_printers(hass: HomeAssistant, connection: websocket_api.ActiveConnection,
             "name": coordinator.alias,
             "model": coordinator.model,
             "serial": coordinator.serial,
-            "has_bridge": coordinator.bridge is not None,
+            "can_print": coordinator.can_print,
         })
     connection.send_result(msg["id"], result)
 
@@ -212,7 +209,11 @@ class ThumbnailView(HomeAssistantView):
 
 
 class UploadView(HomeAssistantView):
-    """Upload a .form file to the bridge's queue: POST the raw file, ?name=part.form."""
+    """Add a .form file to the job library: POST the raw file, ?name=part.form.
+
+    For files over the 100 MB that Home Assistant's file_upload takes; the cards use
+    file_upload (then the add_file action) for anything smaller.
+    """
 
     url = f"/api/{DOMAIN}/{{entry_id}}/upload"
     name = f"api:{DOMAIN}:upload"
@@ -220,31 +221,61 @@ class UploadView(HomeAssistantView):
     async def post(self, request: web.Request, entry_id: str) -> web.Response:
         hass: HomeAssistant = request.app["hass"]
         coordinator = _coordinator(hass, entry_id)
+        library = coordinator.library
         name = os.path.basename(request.query.get("name", ""))
         folder = request.query.get("folder", FOLDER_QUEUE)
+        if library is None:
+            return self.json_message("job library unavailable", HTTPStatus.SERVICE_UNAVAILABLE)
         if not name.lower().endswith(".form") or folder not in (FOLDER_QUEUE, FOLDER_ARCHIVE):
             return self.json_message("name must end in .form", HTTPStatus.BAD_REQUEST)
 
-        # Spool to disk: .form files can be far larger than the HTTP server's body limit.
-        spool = await hass.async_add_executor_job(tempfile.TemporaryFile)
+        # Spool into the library folder itself, so adding it is a rename.
+        incoming = library.root / ".incoming"
+        spool_path = incoming / f"{uuid.uuid4().hex}.part"
+
+        def open_spool():
+            incoming.mkdir(parents=True, exist_ok=True)
+            return spool_path.open("wb")
+
+        spool = await hass.async_add_executor_job(open_spool)
         try:
             size = 0
-            async for chunk in request.content.iter_chunked(1024 * 1024):
-                size += len(chunk)
-                if size > MAX_UPLOAD:
-                    return self.json_message("file too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                await hass.async_add_executor_job(spool.write, chunk)
+            try:
+                async for chunk in request.content.iter_chunked(1024 * 1024):
+                    size += len(chunk)
+                    if size > MAX_UPLOAD:
+                        return self.json_message("file too large", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                    await hass.async_add_executor_job(spool.write, chunk)
+            finally:
+                await hass.async_add_executor_job(spool.close)
             if size == 0:
                 return self.json_message("empty upload", HTTPStatus.BAD_REQUEST)
-            await hass.async_add_executor_job(spool.seek, 0)
             try:
-                result = await coordinator.async_upload(folder, name, spool)
-            except HomeAssistantError as err:
-                rejected = "not a complete" in str(err) or "file name" in str(err)
-                return self.json_message(str(err), HTTPStatus.BAD_REQUEST if rejected else HTTPStatus.BAD_GATEWAY)
+                result = await library.async_add(spool_path, name, folder)
+            except (LibraryError, OSError) as err:
+                return self.json_message(str(err), HTTPStatus.BAD_REQUEST)
         finally:
-            await hass.async_add_executor_job(spool.close)
+            await hass.async_add_executor_job(lambda: spool_path.unlink(missing_ok=True))
         return self.json(result)
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): f"{DOMAIN}/add_file",
+    vol.Required("file_id"): str,
+    vol.Optional("folder", default=FOLDER_QUEUE): vol.In([FOLDER_QUEUE, FOLDER_ARCHIVE]),
+    vol.Optional("device_id"): str,
+    vol.Optional("entry_id"): str,
+})
+@websocket_api.async_response
+async def ws_add_file(hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]) -> None:
+    """Move a file uploaded with /api/file_upload into the job library."""
+    try:
+        coordinator = _resolve(hass, msg)
+        result = await async_add_uploaded_file(hass, coordinator, msg["file_id"], msg["folder"])
+    except HomeAssistantError as err:
+        connection.send_error(msg["id"], "add_failed", str(err))
+        return
+    connection.send_result(msg["id"], result)
 
 
 @callback
@@ -252,5 +283,6 @@ def async_register_api(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_jobs)
     websocket_api.async_register_command(hass, ws_subscribe_jobs)
     websocket_api.async_register_command(hass, ws_printers)
+    websocket_api.async_register_command(hass, ws_add_file)
     hass.http.register_view(ThumbnailView())
     hass.http.register_view(UploadView())

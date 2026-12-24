@@ -1,11 +1,10 @@
-"""Polls the printer, tracks jobs and history, and talks to the bridge."""
+"""Polls the printer, tracks jobs and history, and prints from the job library."""
 from __future__ import annotations
 
-import asyncio
 import logging
 import os
 from collections.abc import Callable
-from datetime import datetime, timedelta
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -14,18 +13,13 @@ from homeassistant.const import CONF_HOST
 from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
-from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.dispatcher import async_dispatcher_send
-from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from .bridge import BridgeClient, BridgeError
 from .const import (
     CONF_ARCHIVE_PRINTED,
-    CONF_BRIDGE_TOKEN,
-    CONF_BRIDGE_URL,
     CONF_HISTORY_SIZE,
     CONF_SCAN_INTERVAL,
     DEFAULT_ARCHIVE_PRINTED,
@@ -36,10 +30,11 @@ from .const import (
     FOLDER_ARCHIVE,
     FOLDER_QUEUE,
     MANUFACTURER,
-    QUEUE_REFRESH,
     SIGNAL_JOBS_UPDATED,
     material_name,
 )
+from .library import JobLibrary, LibraryError, async_get_library, async_release_library
+from .preform import PreFormError
 from .protocol import FormlabsConnectionError, FormlabsPrinterClient, FormlabsProtocolError
 from .state import Event, Job, JobTracker, PrinterStatus, find_reasons, parse_status
 
@@ -83,14 +78,9 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         self.firmware: str | None = ((info.get("version") or {}).get("build") or {}).get("name")
         self.capabilities: list[str] = list(info.get("capabilities") or [])
 
-        bridge_url = entry.options.get(CONF_BRIDGE_URL, entry.data.get(CONF_BRIDGE_URL))
-        bridge_token = entry.options.get(CONF_BRIDGE_TOKEN, entry.data.get(CONF_BRIDGE_TOKEN))
-        self.bridge: BridgeClient | None = (
-            BridgeClient(async_get_clientsession(hass), bridge_url, bridge_token or "") if bridge_url else None
-        )
-        self.bridge_error: str | None = None
-        self.queue: list[dict[str, Any]] = []
-        self.archive: list[dict[str, Any]] = []
+        # Queued and archived files, shared with every printer; set up in async_setup.
+        self.library: JobLibrary | None = None
+        self._unsub_library: CALLBACK_TYPE | None = None
 
         self.tracker = JobTracker()
         self.history: list[dict[str, Any]] = []
@@ -102,9 +92,7 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         self._end_statuses: list[dict[str, Any]] = []
         self.last_end_statuses: list[dict[str, Any]] = []
         self._event_listeners: list[Callable[[Event], None]] = []
-        self._unsub_queue: CALLBACK_TYPE | None = None
         self.last_event: Event | None = None
-        self._thumb_cache: dict[tuple[str, str, float], bytes] = {}
         self._pending_thumb: bytes | None = None
 
     # -- setup / teardown ---------------------------------------------------------------
@@ -113,16 +101,37 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         self.history = [j for j in stored.get("history", []) if isinstance(j, dict)]
         self.tracker.load(stored.get("tracker"))
         await self.hass.async_add_executor_job(lambda: self.thumb_dir.mkdir(parents=True, exist_ok=True))
-        if self.bridge:
-            await self.async_refresh_queue()
-            self._unsub_queue = async_track_time_interval(
-                self.hass, self._async_queue_tick, QUEUE_REFRESH, name=f"{DOMAIN} queue"
-            )
+        self.library = await async_get_library(self.hass, {**self.config_entry.data, **self.config_entry.options})
+        self._unsub_library = self.library.async_add_listener(self._on_library_changed)
+
+    @callback
+    def _on_library_changed(self) -> None:
+        self.async_update_listeners()
+        self._signal_jobs()
+
+    @property
+    def queue(self) -> list[dict[str, Any]]:
+        return self.library.files[FOLDER_QUEUE] if self.library else []
+
+    @property
+    def archive(self) -> list[dict[str, Any]]:
+        return self.library.files[FOLDER_ARCHIVE] if self.library else []
+
+    @property
+    def library_error(self) -> str | None:
+        return self.library.error if self.library else None
+
+    @property
+    def can_print(self) -> bool:
+        return bool(self.library and self.library.has_preform)
 
     async def async_shutdown(self) -> None:
-        if self._unsub_queue:
-            self._unsub_queue()
-            self._unsub_queue = None
+        if self._unsub_library:
+            self._unsub_library()
+            self._unsub_library = None
+        if self.library:
+            await async_release_library(self.hass, self.library)
+            self.library = None
         await self._async_save()
         await self.client.close()
         await self.camera_client.close()
@@ -257,6 +266,8 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
     def _add_history(self, job: dict[str, Any]) -> None:
         self.history.insert(0, job)
         limit = self.config_entry.options.get(CONF_HISTORY_SIZE, DEFAULT_HISTORY_SIZE)
+        if not limit:  # keep everything
+            return
         dropped, self.history = self.history[limit:], self.history[:limit]
         for old in dropped:
             self.hass.async_add_executor_job(self._remove_thumb, old.get("id"))
@@ -304,29 +315,18 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
         return await self.hass.async_add_executor_job(read)
 
     async def async_file_thumbnail(self, folder: str, name: str) -> bytes | None:
-        if not self.bridge:
+        if not self.library:
             return None
-        entry = next((f for f in self._files(folder) if f["name"] == name), None)
-        key = (folder, name, entry["modified"] if entry else 0.0)
-        if key in self._thumb_cache:
-            return self._thumb_cache[key]
-        try:
-            data = await self.bridge.thumbnail(folder, name)
-        except BridgeError:
-            return None
-        if len(self._thumb_cache) > 200:
-            self._thumb_cache.clear()
-        self._thumb_cache[key] = data
-        return data
+        return await self.library.async_thumbnail(folder, name)
 
     async def _async_attach_thumbnail(self, job: Job) -> None:
         """Give a newly started job a thumbnail, from the file it was printed from if known."""
-        if not self.bridge:
+        if not self.library:
             return
         file = job.file
         if not file:
             # Started at the printer or from PreForm: look for a file with the job's name.
-            await self.async_refresh_queue()
+            await self.library.async_refresh()
             wanted = job.name.lower()
             for folder in (FOLDER_QUEUE, FOLDER_ARCHIVE):
                 match = next((f for f in self._files(folder) if f["name"][:-5].lower() == wanted), None)
@@ -350,64 +350,66 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
     def _files(self, folder: str) -> list[dict[str, Any]]:
         return self.queue if folder == FOLDER_QUEUE else self.archive
 
-    async def _async_queue_tick(self, _now: datetime) -> None:
-        await self.async_refresh_queue()
+    def has_file(self, file: dict[str, Any] | None) -> bool:
+        return bool(file and any(f["name"] == file.get("name") for f in self._files(file.get("folder", ""))))
 
     async def async_refresh_queue(self) -> None:
-        if not self.bridge:
-            return
-        try:
-            queue, archive = await asyncio.gather(
-                self.bridge.list_files(FOLDER_QUEUE), self.bridge.list_files(FOLDER_ARCHIVE)
-            )
-        except BridgeError as err:
-            if self.bridge_error != str(err):
-                _LOGGER.warning("Formlabs bridge: %s", err)
-            self.bridge_error = str(err)
-            self.async_update_listeners()
-            return
-        changed = queue != self.queue or archive != self.archive or self.bridge_error is not None
-        self.queue, self.archive, self.bridge_error = queue, archive, None
-        if changed:
-            self.async_update_listeners()
-            self._signal_jobs()
+        if self.library:
+            await self.library.async_refresh()
 
-    def _require_bridge(self) -> BridgeClient:
-        if not self.bridge:
-            raise HomeAssistantError("Configure the formlabs-bridge URL in the integration options to manage jobs")
-        return self.bridge
+    def _require_library(self) -> JobLibrary:
+        if not self.library:
+            raise HomeAssistantError("The job library is not available")
+        return self.library
 
     async def async_print_file(
         self, folder: str, name: str, job_name: str | None = None, keep: bool | None = None
     ) -> dict[str, Any]:
-        bridge = self._require_bridge()
+        library = self._require_library()
         if keep is None:
             archive = self.config_entry.options.get(CONF_ARCHIVE_PRINTED, DEFAULT_ARCHIVE_PRINTED)
         else:
             archive = not keep
         archive = archive and folder == FOLDER_QUEUE
-        listing = next((f for f in self._files(folder) if f["name"] == name), None)
+        listing = library.item(folder, name)
         meta = (listing or {}).get("meta") or {}
         thumb = await self.async_file_thumbnail(folder, name)
-        try:
-            result = await bridge.print_file(folder, name, self.serial, job_name or name[:-5], archive)
-        except BridgeError as err:
-            raise HomeAssistantError(f"Could not print {name}: {err}") from err
-        file = result.get("moved_to") or {"folder": folder, "name": name}
+        title = (job_name or name[:-5])[:120]
+        source = {"folder": folder, "name": name}
+        # Expect the job before sending it: the printer can start it before the upload call returns.
         self._pending_thumb = thumb
         self.tracker.expect(
             dt_util.utcnow(),
-            job_name=result.get("job_name") or job_name or name[:-5],
-            job_id=result.get("job_id"),
-            file=file,
+            job_name=title,
+            file=source,
             has_thumbnail=False,
-            material_code=result.get("material_code") or meta.get("material_code"),
-            layer_count=result.get("layer_count") or meta.get("layer_count"),
+            material_code=meta.get("material_code"),
+            layer_count=meta.get("layer_count"),
             print_time_s=meta.get("print_time_s"),
         )
+        expected = self.tracker.pending
+        try:
+            result = await library.async_print(folder, name, self.serial, self.host, title, archive)
+        except (LibraryError, PreFormError) as err:
+            if self.tracker.pending is expected:
+                self.tracker.pending = None
+                self._pending_thumb = None
+            raise HomeAssistantError(f"Could not print {name}: {err}") from err
+        file = result.get("moved_to") or source
+        if self.tracker.pending is expected and expected is not None:
+            expected.update(
+                job_id=result.get("job_id"),
+                file=file,
+                material_code=result.get("material_code") or meta.get("material_code"),
+                layer_count=result.get("layer_count") or meta.get("layer_count"),
+            )
+        elif (job := self.tracker.job) and job.file == source:  # already started
+            job.file = file
+            job.guid = job.guid or result.get("job_id")
+            self.async_update_listeners()
         await self._async_save()
-        await self.async_refresh_queue()
         await self.async_request_refresh()
+        self._signal_jobs()
         return result
 
     async def async_print_history(self, job_id: str, job_name: str | None = None) -> dict[str, Any]:
@@ -416,9 +418,9 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
             raise HomeAssistantError(f"No history entry {job_id}")
         file = job.get("file")
         if not file:
-            raise HomeAssistantError(f"{job.get('name')} was not started from a file the bridge has; it cannot be reprinted")
-        if not any(f["name"] == file["name"] for f in self._files(file["folder"])):
-            raise HomeAssistantError(f"{file['folder']}/{file['name']} is no longer on the bridge")
+            raise HomeAssistantError(f"{job.get('name')} was not printed from a file in the job library; it cannot be reprinted")
+        if not self.has_file(file):
+            raise HomeAssistantError(f"{file['folder']}/{file['name']} is no longer in the job library")
         return await self.async_print_file(file["folder"], file["name"], job_name or job.get("name"), keep=True)
 
     async def async_print_next(self) -> dict[str, Any]:
@@ -427,28 +429,17 @@ class FormlabsCoordinator(DataUpdateCoordinator[PrinterStatus]):
             raise HomeAssistantError("The queue is empty")
         return await self.async_print_file(FOLDER_QUEUE, self.queue[0]["name"])
 
-    async def async_upload(self, folder: str, name: str, data: Any) -> dict[str, Any]:
-        bridge = self._require_bridge()
-        try:
-            result = await bridge.upload(folder, name, data)
-        except BridgeError as err:
-            raise HomeAssistantError(f"Upload failed: {err}") from err
-        await self.async_refresh_queue()
-        return result
-
     async def async_delete_file(self, folder: str, name: str) -> None:
         try:
-            await self._require_bridge().delete(folder, name)
-        except BridgeError as err:
+            await self._require_library().async_delete(folder, name)
+        except (LibraryError, OSError) as err:
             raise HomeAssistantError(f"Could not delete {name}: {err}") from err
-        await self.async_refresh_queue()
 
     async def async_move_file(self, folder: str, name: str, to: str) -> None:
         try:
-            await self._require_bridge().move(folder, name, to)
-        except BridgeError as err:
+            await self._require_library().async_move(folder, name, to)
+        except (LibraryError, OSError) as err:
             raise HomeAssistantError(f"Could not move {name}: {err}") from err
-        await self.async_refresh_queue()
 
     # -- preheat ---------------------------------------------------------------------------
     PREHEAT_ERRORS = {

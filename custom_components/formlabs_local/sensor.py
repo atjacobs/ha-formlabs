@@ -47,7 +47,6 @@ class FormlabsSensorDescription(SensorEntityDescription):
     value: Callable[[FormlabsCoordinator], Any]
     attrs: Callable[[FormlabsCoordinator], dict[str, Any]] | None = None
     always_available: bool = False
-    needs_bridge: bool = False
 
 
 def _status_attrs(c: FormlabsCoordinator) -> dict[str, Any]:
@@ -149,10 +148,11 @@ SENSORS: tuple[FormlabsSensorDescription, ...] = (
         } if _cartridge(c) else {},
     ),
     FormlabsSensorDescription(
-        key="queue", state_class=SensorStateClass.MEASUREMENT, needs_bridge=True, always_available=True,
-        value=lambda c: len(c.queue) if c.bridge_error is None else None,
+        key="queue", state_class=SensorStateClass.MEASUREMENT, always_available=True,
+        value=lambda c: len(c.queue) if c.library else None,
         attrs=lambda c: {"next": c.queue[0]["name"] if c.queue else None,
-                         "files": [f["name"] for f in c.queue[:25]], "bridge_error": c.bridge_error},
+                         "files": [f["name"] for f in c.queue[:25]], "can_print": c.can_print,
+                         "error": c.library_error},
     ),
     FormlabsSensorDescription(
         key="last_print", always_available=True,
@@ -169,11 +169,7 @@ async def async_setup_entry(
     hass: HomeAssistant, entry: FormlabsConfigEntry, async_add_entities: AddConfigEntryEntitiesCallback
 ) -> None:
     coordinator = entry.runtime_data
-    async_add_entities(
-        FormlabsSensor(coordinator, description)
-        for description in SENSORS
-        if not description.needs_bridge or coordinator.bridge
-    )
+    async_add_entities(FormlabsSensor(coordinator, description) for description in SENSORS)
 
 
 class FormlabsSensor(FormlabsEntity, SensorEntity):

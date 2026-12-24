@@ -24,6 +24,14 @@ jobs:
           # accepts the icons in custom_components/formlabs_local/brand).
           ignore: brands
 
+  app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: frenck/action-addon-linter@v2
+        with:
+          path: "./preformserver"
+
   tests:
     runs-on: ubuntu-latest
     steps:
@@ -33,4 +41,4 @@ jobs:
           python-version: "3.13"
       - run: pip install pytest
       - run: pytest -q tests
-      - run: python -m py_compile bridge/formlabs_bridge.py
+      - run: python -m py_compile custom_components/formlabs_local/*.py

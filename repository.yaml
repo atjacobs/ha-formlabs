@@ -1,0 +1,4 @@
+# Home Assistant app repository: Settings → Apps → App store → ⋮ → Repositories → add this repo's URL.
+name: Formlabs (Local)
+url: https://github.com/atjacobs/ha-formlabs
+maintainer: atjacobs
